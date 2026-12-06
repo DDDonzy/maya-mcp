@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "maya-agent": {
+      "command": "C:\\Program Files\\Autodesk\\Maya2024\\bin\\mayapy.exe",
+      "args": [
+        "<path-to-maya-mcp>\\mcp_server.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
