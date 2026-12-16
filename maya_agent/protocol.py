@@ -6,6 +6,9 @@ and the client Python), so it MUST NOT import ``maya.*`` or third-party.
 
 from __future__ import annotations
 
+import json
+import math
+import threading
 from enum import IntEnum
 
 
@@ -28,9 +31,14 @@ ERR_METHOD = "method_not_allowed"
 ERR_TIMEOUT = "timeout"
 ERR_INTERNAL = "internal"
 ERR_BUSY = "busy"
+ERR_SESSION = "session_mismatch"
+ERR_MODE = "wrong_mode"
+ERR_UNSAVED = "unsaved_changes"
+ERR_EXECUTION = "execution_error"
 
 # Default per-request execution timeout, in seconds.
 DEFAULT_TIMEOUT = 30.0
+CONTEXT_FIELDS = ("scene", "selection", "timeline", "units")
 
 # MCommandMessage type int -> log level string. DISPLAY (1) is deliberately
 # absent: it is aggregated into ``stdout`` instead of the leveled ``logs``.
@@ -44,12 +52,37 @@ LEVEL_NAME: dict[int, str] = {
 }
 
 
-class BadRequest(Exception):
+class BadRequest(ValueError):
     """Raised when an incoming request is malformed (maps to HTTP 400)."""
 
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
+
+
+def encode_json(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8", errors="backslashreplace"
+    )
+
+
+def parse_timeout(value):
+    if type(value) not in (int, float) or not 0 < value <= threading.TIMEOUT_MAX - 15:
+        raise BadRequest("'timeout' must be a positive finite number of seconds")
+    return float(value)
+
+
+def parse_port(value):
+    """A registered endpoint must already have a real, nonzero port."""
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise BadRequest("invalid TCP port")
+    return value
+
+
+def parse_include(value):
+    if not isinstance(value, list) or any(item not in CONTEXT_FIELDS for item in value):
+        raise BadRequest("'include' must be a list of: " + ", ".join(CONTEXT_FIELDS))
+    return value
 
 
 def parse_exec_request(body) -> tuple[str, str, list[str], float, bool]:
@@ -75,16 +108,9 @@ def parse_exec_request(body) -> tuple[str, str, list[str], float, bool]:
     if filename == "<agent>" and argv:
         raise BadRequest("'argv' is only allowed with file code")
 
-    raw_timeout = body.get("timeout", DEFAULT_TIMEOUT)
-    if isinstance(raw_timeout, bool):
-        raise BadRequest("'timeout' must be a positive number")
-    try:
-        timeout = float(raw_timeout)
-    except (TypeError, ValueError):
-        raise BadRequest("'timeout' must be a positive number")
-    if timeout <= 0:
-        raise BadRequest("'timeout' must be a positive number")
-
+    timeout = parse_timeout(body.get("timeout", DEFAULT_TIMEOUT))
+    if not isinstance(body.get("profile", False), bool):
+        raise BadRequest("'profile' must be a boolean")
     raw_undo = body.get("undo_chunk", True)
     if not isinstance(raw_undo, bool):
         raise BadRequest("'undo_chunk' must be a boolean")
@@ -101,16 +127,9 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
     if output_path is not None and (not isinstance(output_path, str) or not output_path.strip()):
         raise BadRequest("'output_path' must be a non-empty string or null")
 
-    raw_w = body.get("width", 1280)
-    raw_h = body.get("height", 720)
-    if isinstance(raw_w, bool) or isinstance(raw_h, bool):
-        raise BadRequest("'width' and 'height' must be positive integers")
-    try:
-        width = int(raw_w)
-        height = int(raw_h)
-    except (TypeError, ValueError):
-        raise BadRequest("'width' and 'height' must be positive integers")
-    if width <= 0 or height <= 0:
+    width = body.get("width", 1280)
+    height = body.get("height", 720)
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
         raise BadRequest("'width' and 'height' must be positive integers")
 
     camera = body.get("camera")
@@ -120,22 +139,10 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
     raw_frame = body.get("frame")
     if raw_frame is None:
         frame = None
-    elif isinstance(raw_frame, bool):
+    elif type(raw_frame) not in (int, float) or not math.isfinite(raw_frame):
         raise BadRequest("'frame' must be a number or null")
     else:
-        try:
-            frame = float(raw_frame)
-        except (TypeError, ValueError):
-            raise BadRequest("'frame' must be a number or null")
+        frame = float(raw_frame)
 
-    raw_timeout = body.get("timeout", DEFAULT_TIMEOUT)
-    if isinstance(raw_timeout, bool):
-        raise BadRequest("'timeout' must be a positive number")
-    try:
-        timeout = float(raw_timeout)
-    except (TypeError, ValueError):
-        raise BadRequest("'timeout' must be a positive number")
-    if timeout <= 0:
-        raise BadRequest("'timeout' must be a positive number")
-
+    timeout = parse_timeout(body.get("timeout", DEFAULT_TIMEOUT))
     return output_path, width, height, camera, frame, timeout

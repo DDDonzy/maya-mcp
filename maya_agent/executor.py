@@ -18,11 +18,14 @@ _EXEC_ENTRY_NAME = "run_user_code"
 class ExecOutcome:
     """Result of executing one snippet: an error trace, or nothing."""
 
-    __slots__ = ("error", "traceback")
+    __slots__ = ("error", "error_type", "traceback", "exit_code", "execution_state")
 
     def __init__(self):
         self.error = None
+        self.error_type = None
         self.traceback = None
+        self.exit_code = None
+        self.execution_state = None
 
 
 def _trim_internal_frames(tb):
@@ -75,19 +78,27 @@ def run_user_code(
         sys.path = [script_dir] + list(saved_path)
 
     chunk_opened = False
-    if is_gui and undo_chunk:
-        try:
-            import maya.cmds as cmds
-            cmds.undoInfo(openChunk=True, chunkName="maya_agent:%s" % os.path.basename(filename))
-            chunk_opened = True
-        except Exception:
-            pass
-
+    started = False
     try:
-        exec(compile(code, filename, "exec"), g, g)
-    except Exception as e:  # noqa: BLE001 - capture all user errors
+        compiled = compile(code, filename, "exec")
+        if is_gui and undo_chunk:
+            try:
+                import maya.cmds as cmds
+                cmds.undoInfo(openChunk=True, chunkName="maya_agent:%s" % os.path.basename(filename))
+                chunk_opened = True
+            except Exception:
+                pass
+        # A nested exec() or import can raise SyntaxError after earlier writes.
+        started = True
+        exec(compiled, g, g)
+    except (Exception, SystemExit, KeyboardInterrupt) as e:
+        out.execution_state = "failed" if started else "not_started"
+        if isinstance(e, SystemExit):
+            out.exit_code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
         tb = _trim_internal_frames(e.__traceback__)
-        out.error = "%s: %s" % (type(e).__name__, e)
+        out.error_type = type(e).__name__
+        detail = str(e)
+        out.error = "%s: %s" % (out.error_type, detail) if detail else out.error_type
         out.traceback = (
             "Traceback (most recent call last):\n"
             + "".join(traceback.format_tb(tb))

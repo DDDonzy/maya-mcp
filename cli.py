@@ -3,9 +3,10 @@
 
 给命令行直接调用，等价于 `python -m maya_agent`：
 
-    python cli.py exec_code (CODE | --file F [--arg VALUE]...) [--port P] [--timeout T]
-    python cli.py run_maya  [--port P] [--mayapy PATH] [--timeout T]
-    python cli.py shutdown  [--port P]
+    python cli.py status
+    python cli.py exec_code (CODE | --file F [--arg VALUE]...) [--session-id ID] [--profile]
+    python cli.py run_maya  [--gui] [--version YEAR] [--reuse]
+    python cli.py shutdown  --session-id ID
 
 薄封装：把项目根目录加入 sys.path 后转发给包的 CLI，行为完全一致。
 """

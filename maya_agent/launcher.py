@@ -6,12 +6,14 @@ or interactive-desktop ``maya.exe`` and waits for the agent HTTP server.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
-from . import client, config
+from . import client, config, protocol
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]  # maya-agent/ (holds the maya_agent package)
 
@@ -101,104 +103,90 @@ def _version_matches(running_version: str | None, requested: str | None) -> bool
     return cur == req or cur.startswith(req + ".") or cur.startswith(req + " ")
 
 
+def _expected_version(version, custom_path):
+    if version is not None:
+        return version
+    cfg = config.load_config()
+    if custom_path or cfg.get("maya_path") or cfg.get("mayapy_path"):
+        return None  # A path alone does not identify a compatible live Maya.
+    pinned = cfg.get("maya_version")
+    if pinned and str(pinned).lower() not in ("auto", "latest"):
+        return pinned
+    latest = config.find_maya_installation()
+    return latest["version"] if latest else None
+
+
 def run_maya(
     mayapy_path: str | None = None,
     *,
-    port: int | None = None,
     timeout: float = 120.0,
     gui: bool = False,
     maya_path: str | None = None,
     version: str | None = None,
-) -> int:
-    """Spawn a Maya instance (headless ``mayapy`` or visible GUI ``maya.exe``)
-    that opens the agent HTTP server; return its port.
+    reuse: bool = False,
+) -> dict:
+    """Start an independent Maya and return its verified session."""
+    timeout = protocol.parse_timeout(timeout)
+    if str(version).strip().lower() in ("auto", "latest"):
+        latest = config.find_maya_installation()
+        if not latest:
+            raise FileNotFoundError("no installed Maya version found")
+        version = latest["version"]
+    if not isinstance(gui, bool) or not isinstance(reuse, bool):
+        raise protocol.BadRequest("gui and reuse must be booleans")
+    if (gui and mayapy_path) or (not gui and maya_path):
+        raise protocol.BadRequest("executable path does not match requested mode")
+    mode = "gui" if gui else "headless"
+    path = maya_path if gui else mayapy_path
+    expected = _expected_version(version, path)
+    if reuse:
+        if not expected or path:
+            raise protocol.BadRequest("reuse requires a known version without a custom path")
+        matches = [item for item in client.sessions()
+                   if item["mode"] == mode and _version_matches(item["version"], expected)]
+        if matches:
+            return dict(client.single_session(matches), reused=True)
 
-    If a healthy server is already up on ``port``:
-    - Reuses it when mode and (if specified) ``version`` are compatible.
-    - When upgrading from headless to GUI (or switching headless version),
-      shuts down the headless server first so the requested Maya can take over.
-    - Never kills an existing GUI Maya running a different version.
-    """
-    port = int(port or config.get_host_port()[1])
-    current = client.status(port)
-    if current.get("running"):
-        mode_ok = (not gui) or (current.get("mode") == "gui")
-        ver_ok = _version_matches(current.get("maya_version"), version)
-        if mode_ok and ver_ok:
-            return port
-        if current.get("mode") == "gui" and not ver_ok:
-            raise RuntimeError(
-                "GUI Maya %s is already running on port %s (requested version %s); "
-                "use a different port or shut down the existing server first"
-                % (current.get("maya_version"), port, version)
-            )
-        try:
-            client.request("POST", "/shutdown", port, timeout=3.0)
-        except ConnectionError:
-            pass
-        deadline_stop = time.time() + 5.0
-        while time.time() < deadline_stop:
-            if not client.health(port, timeout=1.0):
-                break
-            time.sleep(0.2)
-
-    log = config.rotate_log_file()
+    resolve = config.get_maya_gui_path if gui else config.get_mayapy_path
+    executable = Path(path or resolve(version=version))
+    if not executable.is_file():
+        raise FileNotFoundError("Maya executable not found: %s" % executable)
+    launch_id = uuid.uuid4().hex
+    log = config.get_log_dir() / ("launch-%s.log" % launch_id)
     child_env = config.clean_maya_env()
-
+    boot = "import sys; sys.path.insert(0, %r); " % _PACKAGE_ROOT.as_posix()
+    flags = 0
+    launched = False
     if gui:
-        maya_exe = Path(maya_path or config.get_maya_gui_path(version=version))
-        if not maya_exe.exists():
-            raise FileNotFoundError("maya.exe not found: %s (set maya_version/maya_path in config.json)" % maya_exe)
-        pkg_dir = str(_PACKAGE_ROOT).replace("\\", "/")
-        py_boot = (
-            "import sys; sys.path.insert(0, '%s'); "
-            "from maya_agent import agent_server; agent_server(port=%d)"
-            % (pkg_dir, port)
-        )
-        mel_cmd = 'python("%s");' % py_boot
-        cmd = [str(maya_exe), "-command", mel_cmd]
-        launched = False
+        boot += "from maya_agent import agent_server; agent_server(_launch_id=%r)" % launch_id
+        cmd = [str(executable), "-command", "python(%s);" % json.dumps(boot, ensure_ascii=False)]
         if sys.platform == "win32":
             launched = _spawn_windows_interactive(cmd, _PACKAGE_ROOT, env=child_env)
-        if not launched:
-            with open(log, "ab") as fh:
-                subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
-                    close_fds=True, cwd=str(_PACKAGE_ROOT), env=child_env,
-                )
     else:
-        mayapy = Path(mayapy_path or config.get_mayapy_path(version=version))
-        if not mayapy.exists():
-            raise FileNotFoundError("mayapy not found: %s (set maya_version/mayapy_path in config.json)" % mayapy)
-
-        flags = 0
+        boot += "from maya_agent.server import _run_standalone; _run_standalone(%r)" % launch_id
+        cmd = [str(executable), "-c", boot]
         if sys.platform == "win32":
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000008  # DETACHED_PROCESS
 
-        boot = (
-            "import sys; sys.path.insert(0, %r)\n"
-            "import maya.standalone\n"
-            "maya.standalone.initialize(name='python')\n"
-            "from maya_agent import agent_server\n"
-            "server = agent_server(port=%d)\n"
-            "try:\n"
-            "    server.wait_closed()\n"
-            "finally:\n"
-            "    maya.standalone.uninitialize()\n"
-            % (str(_PACKAGE_ROOT), port)
-        )
-
+    process = None
+    if not launched:
         with open(log, "ab") as fh:
-            subprocess.Popen(
-                [str(mayapy), "-c", boot],
-                stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
+            process = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
                 close_fds=True, creationflags=flags, cwd=str(_PACKAGE_ROOT), env=child_env,
             )
 
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if client.health(port, timeout=2.0):
-            return port
-        time.sleep(1.0)
-    raise TimeoutError("%s Maya did not come up on port %s (see %s)" % ("GUI" if gui else "headless", port, log))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        matches = client.sessions(launch_id=launch_id)
+        if matches:
+            session = client.single_session(matches)
+            if session["mode"] != mode or not _version_matches(session["version"], expected):
+                raise RuntimeError("unexpected Maya identity after launch: %s (%s %s)"
+                                   % (session["session_id"], session["mode"], session["version"]))
+            return session
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("Maya exited during startup (see %s)" % log)
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    raise TimeoutError("%s Maya startup unconfirmed; check sessions before retrying%s"
+                       % (mode, "" if launched else " (see %s)" % log))

@@ -2,9 +2,9 @@
 
 Standard library only; imported by both runtimes, so NO ``maya.*`` / 3rd-party.
 
-One config file: ``<maya_agent_root>/config.json``. Holds optional ``port``,
-``maya_version``, ``mayapy_path``, and ``maya_path``. When no explicit version
-or path is configured, the newest installed Autodesk Maya is auto-detected.
+``<maya_agent_root>/config.json`` holds optional ``maya_version``,
+``mayapy_path`` and ``maya_path`` settings. Without an explicit version or
+path, the newest installed Autodesk Maya is auto-detected.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ PROJECT_CONFIG_PATH = _PACKAGE_ROOT / "config.json"
 MCP_CONFIG_PATH = _PACKAGE_ROOT / "mcp_config.json"
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 45719
 DEFAULT_MAYAPY = "mayapy.exe"
 DEFAULT_MAYA_GUI = "maya.exe"
 DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -167,7 +166,11 @@ def load_config() -> dict:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    # Ignore legacy bindings without rewriting the file on a read.
+    data.pop("port", None)
+    return data
 
 
 def get_mayapy_path(version: str | int | None = None) -> str:
@@ -284,11 +287,6 @@ def clean_maya_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return out
 
 
-def get_host_port() -> tuple[str, int]:
-    """``(host, port)`` -- host is always loopback; port from config or default."""
-    return DEFAULT_HOST, int(load_config().get("port", DEFAULT_PORT))
-
-
 def _write_json_utf8(path: Path, data: dict) -> None:
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     path.write_text(text, encoding="utf-8")
@@ -337,7 +335,6 @@ def get_config_summary() -> dict:
         "effective_version": eff_version,
         "effective_mayapy": eff_mayapy,
         "effective_maya": eff_maya,
-        "port": get_host_port()[1],
         "config_path": str(PROJECT_CONFIG_PATH),
     }
 
@@ -345,7 +342,6 @@ def get_config_summary() -> dict:
 def update_config(
     *,
     maya_version: str | None = None,
-    port: int | None = None,
     sync_mcp_config: bool = True,
 ) -> dict:
     """Update ``config.json`` (and optionally ``mcp_config.json``) and return summary."""
@@ -367,14 +363,6 @@ def update_config(
             cfg["maya_version"] = match["version"]
             cfg.pop("mayapy_path", None)
             cfg.pop("maya_path", None)
-
-    if port is not None:
-        p = int(port)
-        if not (1 <= p <= 65535):
-            raise ValueError("'port' must be between 1 and 65535")
-        cfg["port"] = p
-    elif "port" not in cfg:
-        cfg["port"] = DEFAULT_PORT
 
     _write_json_utf8(PROJECT_CONFIG_PATH, cfg)
 
