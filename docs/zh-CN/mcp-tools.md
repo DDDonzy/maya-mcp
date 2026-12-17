@@ -6,46 +6,45 @@
 
 | 任务 | 工具 | 默认超时 |
 | --- | --- | --- |
-| 发现实例、查询场景 | [maya_context](#maya_context) | 30 秒 |
-| 选择版本、启动或关闭 | [maya_manage](#maya_manage) | 启动 120 秒，关闭 30 秒 |
-| 执行 Python | [maya_exec](#maya_exec) | 30 秒 |
+| 发现实例、选择版本、启动或关闭 | [maya_session](#maya_session) | 启动 120 秒，其余 30 秒 |
+| 查询场景或执行 Python | [maya_exec](#maya_exec) | 30 秒 |
 | 获取一张 GUI 视口截图 | [maya_capture_viewport](#maya_capture_viewport) | 30 秒 |
 
-## maya_context
+## maya_session
+
+### 发现在线会话
 
 ```python
-maya_context()
-maya_context(session_id="<ID>", include=["scene", "selection", "timeline", "units"])
+maya_session(action="list")
+maya_session(action="list", session_id="<ID>")
 ```
 
-不传参数时只列出已接入的有效实例，每项包含 `session_id`、`mode`、`version`、`busy` 和 `pid`。没有实例时返回 `{"sessions":[]}`。`include` 只针对一个目标，在 Maya 主线程上按需读取场景、选择（数量及前 5 项）、时间轴和单位。
+列出已接入的有效 Bridge，不访问 Maya 场景。每项包含 `session_id`、`mode`、`version`、`busy` 和 `pid`，没有实例时返回 `{"sessions":[]}`。若发现预算内有已登记 Bridge 未及时响应，还会额外返回 `incomplete: true`、`unreachable_count` 和 `unreachable`。传入 `session_id` 可直接查询单个 Bridge 的状态。
 
-已知 ID 时直接调用目标工具，不需要先查询。省略 ID 时，执行、读取详情或截图必须能唯一确定目标；截图只考虑 GUI。多个候选会返回 `ambiguous_session`，不会根据忙闲状态或启动时间猜测。**关闭始终需要 ID。**
-
-## maya_manage
+**`maya_exec` 和关闭（`shutdown`）始终必须传入 `session_id`。** 省略 ID 时，`maya_capture_viewport` 必须满足仅存在唯一在线 GUI 且无不可达 GUI 候选，否则返回 `ambiguous_session`。
 
 ### 选择版本
 
 ```python
-maya_manage(action="config")
-maya_manage(action="config", version="auto")
-maya_manage(action="config", version="2024", sync_mcp_config=False)
+maya_session(action="config")
+maya_session(action="config", version="auto")
+maya_session(action="config", version="2024", sync_mcp_config=False)
 ```
 
-仓库的 [config.json](../../config.json) 默认为 `{}`。首次启动前先查询配置。若 `initialized=false`，请用户选择已安装的年份，或选择 `"auto"` 跟随最新版本。已接入的窗口可以直接使用。
+本机默认配置保存在已加入 `.gitignore` 的 `config.local.json`（模板见 [config.example.json](../../config.example.json)）。兼容读取 1.x 遗留的 `config.json`，下次保存时迁移写入 `config.local.json`。首次启动前先查询配置：若 `initialized=false`，请用户选择已安装的年份或 `"auto"`。若先前配置的版本已被卸载，仍会结构化返回 `installed_versions` 与 `resolution_error`。配置文件损坏时返回 `config_error` 且绝不覆盖原文件。
 
-保存版本时默认同步仓库中**已有的** `mcp_config.json`。传 `sync_mcp_config=False` 可关闭同步。该选项不会替你修改 AI 客户端自己的全局配置。
+保存版本时返回 `config_saved: true`，并默认同步仓库中**已有的** `mcp_config.json`（独立报告 `mcp_config_synced` 与任何 `sync_error`）。传 `sync_mcp_config=False` 可关闭同步。该选项不会替你修改 AI 客户端自己的全局配置。
 
 ### 启动与关闭
 
 ```python
-maya_manage(action="start", mode="gui", version="2024")
-maya_manage(action="start", mode="headless", version="2024", reuse=True)
-maya_manage(action="shutdown", session_id="<ID>")
+maya_session(action="start", mode="gui", version="2024")
+maya_session(action="start", mode="headless", version="2024", reuse=True)
+maya_session(action="shutdown", session_id="<ID>")
 ```
 
-- 启动必须指定 `mode`，默认新建实例，返回包含 `session_id` 的摘要。单次启动可指定 `version`，或用 `maya_path`（GUI）/ `mayapy_path`（Headless）指定可执行文件。
-- 只有允许沿用原场景时才传 `reuse=True`。只有唯一一个模式、版本均匹配的实例可以复用。启动超时后实例仍可能就绪，先查询再决定是否重新启动。
+- 启动必须指定 `mode`，默认新建实例，返回包含 `session_id` 的摘要。单次启动可在 `version` 与自定义可执行路径（GUI 用 `maya_path`、Headless 用 `mayapy_path`）之间**二选一**，同时传入会在启动前直接拒绝。
+- 只有允许沿用原场景时才传 `reuse=True`。必须存在唯一匹配的在线实例且无同类不可达候选才能复用。启动超时后实例仍可能就绪，先查询再决定是否重新启动。
 - 忙碌的实例拒绝关闭。GUI 返回 `modified`，只停止 Bridge，不退出 Maya。Headless 有未保存修改时拒绝关闭，否则由初始化线程清理并退出。`status: "accepted"` 只表示请求已受理，不表示进程已退出。
 
 ## maya_exec
@@ -58,9 +57,11 @@ maya_exec(
 maya_exec(session_id="<ID>", file_path="D:/pipeline/check.py", args=["--summary"], profile=True)
 ```
 
-`code` 和 UTF-8 脚本的 `file_path` 必须二选一。只有文件模式接受字符串数组 `args`，脚本通过 `sys.argv[1:]` 读取。代码在 Maya 主线程的持久 `__main__` 命名空间中执行，可直接使用 `maya.cmds`、OpenMaya 和 MEL。
+**`session_id` 为必填项**（并在结果中回显）。`code` 和 UTF-8 脚本（兼容有无 BOM）的 `file_path` 必须二选一。只有文件模式接受字符串数组 `args`，脚本通过 `sys.argv[1:]` 读取。代码在 Maya 主线程的持久 `__main__` 命名空间中执行，可直接使用 `maya.cmds`、OpenMaya 和 MEL。
 
-`session_id` 不标识场景。修改前在同一段 Python 中检查场景和操作前提。GUI 默认用 `undo_chunk=True` 把操作组合成一个撤销块，**失败时不会保证自动回滚**。
+`session_id` 不标识场景。修改前在同一段 Python 中检查场景和操作前提。在 GUI 模式下，MCP **自动用 `try / finally` 把整次执行打包为一个撤销块**——**请勿在代码中手写 `cmds.undoInfo(openChunk/closeChunk)`**。**这不保证失败时自动回滚。** 若极少数情况下撤销块打开或关闭报错，结果会在保留原输出/异常的同时附带 `undo_opened: false` 或 `undo_closed: false` 与 `undo_error`。
+
+`ok: true` 仅表示 Python 脚本未抛出未捕获异常。若 Maya 产生了 `error` 级消息，结果会附带 `error_log_count` 与 `logs`，请一并检查。
 
 ### 输出与性能
 
@@ -74,17 +75,18 @@ maya_exec(session_id="<ID>", file_path="D:/pipeline/check.py", args=["--summary"
 
 ```python
 maya_capture_viewport(session_id="<GUI ID>", camera="persp", frame=12, return_image=True)
+maya_capture_viewport(session_id="<GUI ID>", output_path="D:/captures/pose.png")
 ```
 
-仅支持 GUI。每次生成一张 PNG，默认使用当前视口和当前帧，尺寸参数默认为 1280 × 720。可指定 `output_path`、`width`、`height`、`camera` 和 `frame`。默认在系统临时目录创建唯一文件，返回 `path`、`width`、`height`、`frame`；只有 `return_image=True` 才内联图片。
+仅支持 GUI。每次直接通过 OpenMaya API（`M3dView.getM3dViewFromModelPanel` + `readColorBuffer` + `MImage`，不调用 `cmds.playblast`）截取目标面板，默认生成压缩 **JPEG**（质量 85，临时目录唯一 `.jpg`），传入 `.png` 后缀的 `output_path` 时生成无损 **PNG**，不支持其他后缀（会在调用 Maya 前直接拒绝）。默认使用当前视口、当前帧和 1280 × 720 最大尺寸上限（视口更大时等比缩小，更小时不强行放大），返回 `path`、`format`、`width`、`height`、`frame`、`camera`、`capture_method` 与 `session_id`；只有 `return_image=True` 才内联图片（`image/jpeg` 或 `image/png`）。
 
-截图只使用本次临时目录里的 `playblast` 或 `M3dView` 结果，读取 PNG 的实际尺寸。恢复焦点、目标视口的相机和时间后才替换目标文件。失败时不会搜索或移动同名旧图。
+读取帧缓冲前会核验目标面板、帧号与相机一致性，在私有临时目录中校验图像字节完整性与实际尺寸，并在恢复焦点、相机和时间后才原子替换目标文件。失败时绝不覆盖或复用旧图。
 
 日志和截图可能含场景信息。请按需清理系统临时目录 `maya-agent/` 下的相关文件。
 
-## 超时与错误
+## 超时、取消与错误
 
-`timeout` 单位为秒。stdio 按请求顺序处理，不是并发任务队列。失败时查看 `error_code`、`error_type`、`error`，以及可用的 HTTP 状态、`traceback` 和先前输出。
+`timeout` 单位为秒（发现阶段在共享总预算下并行探测）。stdio 按请求顺序处理，不是并发任务队列；客户端取消或断开**不会**中断已在 Maya 中运行的脚本，也不能保证排队中的写操作未开始。失败时查看 `error_code`、`error_type`、`error`，以及可用的 HTTP 状态、`traceback` 和先前输出。
 
 | `execution_state` | 含义 |
 | --- | --- |

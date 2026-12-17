@@ -36,7 +36,7 @@ class Sessions(OfflineCase):
 
     def test_attach_and_restart_publish_only_the_os_assigned_endpoint(self):
         config.PROJECT_CONFIG_PATH.write_text('{"port":45001}', encoding="utf-8")
-        self.assertEqual(client.context(), {"sessions": []})
+        self.assertEqual(client.list_sessions(), {"sessions": []})
         self.request.assert_not_called()
         self.bind.side_effect = [Mock(server_address=(config.DEFAULT_HOST, p)) for p in (47900, 48100)]
         with redirect_stdout(io.StringIO()) as banner:
@@ -47,7 +47,7 @@ class Sessions(OfflineCase):
         self.endpoints[bridge.port] = bridge
         old = bridge.session_id
         self.assertEqual(next(registry.entries(old))["port"], 47900)
-        self.assertEqual(client.context()["sessions"][0]["session_id"], old)
+        self.assertEqual(client.list_sessions()["sessions"][0]["session_id"], old)
         with self.assertRaisesRegex(RuntimeError, "already running"):
             server.agent_server()
         bridge.stop()
@@ -80,26 +80,29 @@ class Sessions(OfflineCase):
         self.maya.utils.executeDeferred.assert_not_called()
 
     def test_discovery_never_guesses_or_touches_scene(self):
-        self.assertEqual(self.tool("maya_context"), {"sessions": []})
+        self.assertEqual(self.tool("maya_session", action="list"), {"sessions": []})
         gui = self.attach()
         other = self.attach(mode="headless")
         other._exec_lock.acquire()
         self.cmds.reset_mock()
-        sessions = self.tool("maya_context")["sessions"]
+        sessions = self.tool("maya_session", action="list")["sessions"]
         self.assertEqual({item["session_id"] for item in sessions}, {gui.session_id, other.session_id})
         self.assertTrue(all("port" not in item for item in sessions))
-        detail = self.tool("maya_context", session_id=other.session_id)
+        detail = self.tool("maya_session", action="list", session_id=other.session_id)
         self.assertTrue(detail["busy"])
         self.assertNotIn("port", detail)
         self.assertEqual(self.cli("status", "--session-id", other.session_id), (0, detail))
         self.assertTrue(all("port" not in item for item in self.cli("status")[1]["sessions"]))
         failure = self.tool("maya_exec", error=True, code="print(1)")
-        self.assertEqual((failure["error_code"], len(failure["candidates"])), ("ambiguous_session", 2))
-        self.assertEqual(self.tool("maya_context", error=True, include=["scene"])["error_code"],
-                         "ambiguous_session")
+        self.assertEqual((failure["error_code"], failure["execution_state"]), ("bad_request", "not_started"))
+        with self.assertRaises(client.MayaExecError) as err:
+            client.exec_code(code="print(1)")
+        self.assertEqual((err.exception.error_code, len(err.exception.details["candidates"])),
+                         ("ambiguous_session", 2))
         self.assertEqual(self.tool("maya_capture_viewport", error=True,
                                    session_id=other.session_id)["error_code"], "wrong_mode")
         self.assertEqual(self.cmds.mock_calls, [])
+        self.assertNotIn("/context", server.Handler.routes)
         self.assertEqual(self.tool("maya_exec", session_id=gui.session_id, code="print(1)")["stdout"], "1")
 
     def test_cli_never_silently_routes_a_legacy_port_argument(self):
@@ -114,42 +117,12 @@ class Sessions(OfflineCase):
         self.assertFalse(config.PROJECT_CONFIG_PATH.exists())
         launcher.subprocess.Popen.assert_not_called()
 
-    def test_scene_fields_run_in_main_thread_pump_only_when_requested(self):
-        bridge = self.attach(mode="headless")
-        ids = []
-        self.cmds.ls.side_effect = lambda **kw: ids.append(threading.get_ident()) or list(range(12))
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(client.context, bridge.session_id, include=["selection"], timeout=2)
-            bridge._job_queue.get(timeout=2)()
-            result = future.result(timeout=2)
-        self.assertEqual(ids, [threading.get_ident()])
-        self.assertEqual(result["selection"], {"count": 12, "sample": [0, 1, 2, 3, 4]})
-        self.cmds.file.assert_not_called()
-        self.cmds.currentTime.assert_not_called()
-        self.cmds.currentUnit.assert_not_called()
-        self.assertEqual(self.tool("maya_context", error=True, include=["all"])["error_code"], "bad_request")
-
-    def test_gui_context_scene_units_timeline_without_selection_or_exec(self):
-        bridge = self.attach()
-        self.cmds.file.side_effect = lambda **kw: "asset.ma" if "sceneName" in kw else True
-        self.cmds.currentTime.return_value = 2
-        self.cmds.playbackOptions.side_effect = lambda **kw: 1 if "minTime" in kw else 24
-        self.cmds.currentUnit.side_effect = ["cm", "deg", "film"]
-        details = self.tool("maya_context", session_id=bridge.session_id, include=["scene", "units", "timeline"])
-        self.assertNotIn("port", details)
-        self.assertEqual(details["scene"], {"path": "asset.ma", "modified": True})
-        self.assertEqual(details["timeline"], {"current": 2, "min": 1, "max": 24})
-        self.assertEqual(details["units"], {"linear": "cm", "angle": "deg", "time": "film"})
-        self.cmds.ls.assert_not_called()
-        self.maya.utils.executeDeferred.assert_called_once()
-        self.om.MCommandMessage.addCommandOutputCallback.assert_not_called()
-
     def test_dead_or_invalid_records_are_not_operable(self):
         bridge = self.attach()
         del self.endpoints[bridge.port]
         folder = self.tmp / "sessions"
         (folder / (registry.new_id() + ".json")).write_text("broken", encoding="utf-8")
-        self.assertEqual(client.context()["sessions"], [])
+        self.assertEqual(client.list_sessions()["sessions"], [])
         with self.assertRaises(client.ServerNotRunning):
             client.shutdown(bridge.session_id)
         self.assertTrue(all(c[0][0] == "GET" for c in self.request.call_args_list))
@@ -168,11 +141,11 @@ class Sessions(OfflineCase):
             return Mock()
 
         launcher.subprocess.Popen.side_effect = spawn
-        result = self.tool("maya_manage", action="start", mode="headless", version="2024", reuse=True)
+        result = self.tool("maya_session", action="start", mode="headless", version="2024", reuse=True)
         self.assertEqual(result["session_id"], launched[0].session_id)
         self.assertEqual(result["mode"], "headless")
         self.assertNotIn("port", result)
-        reused = self.tool("maya_manage", action="start", mode="headless", version="2024", reuse=True)
+        reused = self.tool("maya_session", action="start", mode="headless", version="2024", reuse=True)
         self.assertEqual(reused, dict(result, reused=True))
         self.assertFalse(gui._closing or old._closing)
         status, reused = self.cli("run_maya", "--version", "2024", "--reuse")
@@ -211,19 +184,107 @@ class Sessions(OfflineCase):
     def test_started_mode_and_version_must_match(self):
         exe = self.tmp / "empty.exe"
         exe.touch()
+        # Custom path and explicit version are mutually exclusive before spawning.
+        for kw in (dict(mayapy_path=exe, version="2024"), dict(gui=True, maya_path=exe, version="2024"),
+                   dict(mayapy_path=exe, version="auto")):
+            with self.assertRaises(client.protocol.BadRequest):
+                launcher.run_maya(**kw)
+        launcher.subprocess.Popen.assert_not_called()
+        launcher._spawn_windows_interactive.assert_not_called()
+
+        self.installs.return_value = [dict(version="2024", mayapy=str(exe), maya=str(exe))]
         for mode, version in (("gui", "2024"), ("headless", "2023")):
             def spawn(cmd, **kwargs):
                 self.attach(mode=mode, version=version, launch_id=re.search("[a-f0-9]{32}", cmd[-1]).group())
                 return Mock()
             launcher.subprocess.Popen.side_effect = spawn
-            with self.assertRaisesRegex(RuntimeError, "unexpected Maya identity"):
-                launcher.run_maya(mayapy_path=exe, version="2024")
+            with self.assertRaises(client.MayaExecError) as err:
+                launcher.run_maya(version="2024")
+            self.assertEqual(err.exception.error_code, "unexpected_session")
+            self.assertEqual(err.exception.execution_state, "completed")
+            self.assertEqual(err.exception.details["session"]["version"], version)
+
+    def test_partial_discovery_timeout_never_routes_implicitly_to_other_window(self):
+        first = self.attach()
+        second = self.attach()
+        timed_out = {first.port}
+
+        def flaky(method, path, port, payload=None, timeout=None):
+            if port in timed_out:
+                raise ConnectionError("timed out") from TimeoutError("timed out")
+            return self.route(method, path, port, payload, timeout)
+
+        self.request.side_effect = flaky
+        listed = self.tool("maya_session", action="list")
+        self.assertEqual([s["session_id"] for s in listed["sessions"]], [second.session_id])
+        self.assertTrue(listed["incomplete"])
+        self.assertEqual(listed["unreachable_count"], 1)
+        self.assertEqual([s["session_id"] for s in listed["unreachable"]], [first.session_id])
+
+        # Implicit operations must refuse rather than silently picking B.
+        with self.assertRaises(client.MayaExecError) as err:
+            client.exec_code(code="touched = True")
+        self.assertEqual((err.exception.error_code, err.exception.execution_state),
+                         ("ambiguous_session", "not_started"))
+        self.assertTrue(err.exception.details["incomplete"])
+        self.assertEqual(self.tool("maya_capture_viewport", error=True)["error_code"], "ambiguous_session")
+        reuse_err = self.tool("maya_session", error=True, action="start", mode="gui", version="2024", reuse=True)
+        self.assertEqual((reuse_err["error_code"], reuse_err["incomplete"]), ("ambiguous_session", True))
+
+        # Explicit target A fails cleanly without falling over to B.
+        direct_a = self.tool("maya_exec", error=True, session_id=first.session_id, code="touched = True")
+        self.assertEqual((direct_a["error_code"], direct_a["execution_state"], direct_a["session_id"]),
+                         ("session_unreachable", "not_started", first.session_id))
+        self.assertFalse(hasattr(self.main, "touched"))
+
+        # Explicit target B still succeeds and echoes its session_id.
+        ok_b = self.tool("maya_exec", session_id=second.session_id, code="print('B')")
+        self.assertEqual(ok_b, {"ok": True, "stdout": "B", "session_id": second.session_id})
+
+        # Once A is definitively dead (ConnectionRefusedError), implicit discovery cleanly selects B.
+        del self.endpoints[first.port]
+        timed_out.clear()
+        clean = self.tool("maya_session", action="list")
+        self.assertEqual([s["session_id"] for s in clean["sessions"]], [second.session_id])
+        self.assertNotIn("incomplete", clean)
+
+    def test_parallel_discovery_uses_shared_budget_not_serial_sum(self):
+        import time
+
+        bridges = [self.attach() for _ in range(4)]
+
+        def slow(method, path, port, payload=None, timeout=None):
+            time.sleep(0.06)
+            raise ConnectionError("timed out") from TimeoutError("timed out")
+
+        self.request.side_effect = slow
+        start = time.perf_counter()
+        result = client.list_sessions(timeout=0.05)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(result["sessions"], [])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(result["unreachable_count"], len(bridges))
+
+    def test_cli_json_output_survives_narrow_cp1252_stdout(self):
+        from maya_agent import __main__ as cli_mod
+
+        bridge = self.attach()
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp1252")
+        with redirect_stdout(wrapper):
+            code = cli_mod.main(["exec_code", "--session-id", bridge.session_id, "print('中文成功')"])
+            wrapper.flush()
+        self.assertEqual(code, 0)
+        parsed = json.loads(raw.getvalue().decode("cp1252"))
+        self.assertEqual(parsed["stdout"], "中文成功")
+        self.assertEqual(parsed["session_id"], bridge.session_id)
 
 
 class Shutdown(OfflineCase):
     def test_reject_busy_dirty_and_require_id(self):
         bridge = self.attach(mode="headless")
-        self.assertEqual(self.tool("maya_manage", error=True, action="shutdown")["error_code"], "bad_request")
+        self.assertEqual(self.tool("maya_session", error=True, action="shutdown")["error_code"], "bad_request")
         bridge._exec_lock.acquire()
         status, failure = self.cli("shutdown", "--session-id", bridge.session_id)
         self.assertNotEqual(status, 0)
@@ -243,15 +304,16 @@ class Shutdown(OfflineCase):
         bridge = self.attach()
         for code, body in ((503, {"ok": True}), (200, {"ok": False}), (200, {"ok": True})):
             self.request.side_effect = [bridge.handle_health(), (code, body)]
-            failure = self.tool("maya_manage", error=True, action="shutdown", session_id=bridge.session_id)
+            failure = self.tool("maya_session", error=True, action="shutdown", session_id=bridge.session_id)
             self.assertNotIn("shutdown", failure)
         self.request.side_effect = self.route
         self.cmds.file.return_value = True
-        accepted = self.tool("maya_manage", action="shutdown", session_id=bridge.session_id)
+        accepted = self.tool("maya_session", action="shutdown", session_id=bridge.session_id)
         self.assertEqual((accepted["status"], accepted["scope"]), ("accepted", "bridge"))
         self.assertTrue(accepted["modified"])
         self.assertTrue(bridge._closing)
-        self.assertEqual(bridge.handle_context({"session_id": bridge.session_id})[0], 503)
+        self.assertEqual(bridge.handle_exec({"session_id": bridge.session_id, "code": "pass",
+                                             "filename": "<agent>", "argv": []})[0], 503)
         self.maya.standalone.uninitialize.assert_not_called()
 
     def test_abandoned_dirty_check_does_not_close_later(self):
@@ -261,7 +323,7 @@ class Shutdown(OfflineCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             bridge._schedule = pool.submit
             try:
-                error = self.tool("maya_manage", error=True, action="shutdown",
+                error = self.tool("maya_session", error=True, action="shutdown",
                                   session_id=bridge.session_id, timeout=0.15)
                 self.assertEqual(error["execution_state"], "running")
             finally:

@@ -26,7 +26,7 @@ $MAYAPY = "C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe"
 $id = "m_0123456789abcdef0123456789abcdef"
 ```
 
-**New window:** If you need a separate scene, use this command instead to start a new instance and retrieve its ID. Omit `--gui` for a headless instance. Use `--reuse` only if you are willing to keep an existing scene.
+**New window:** If you need a separate scene, use this command instead to start a new instance and retrieve its ID. Omit `--gui` for a headless instance. Pass either `--version` or a custom executable path (`--maya` / `--mayapy`), not both. Use `--reuse` only if you are willing to keep an existing scene.
 
 ```powershell
 $gui = & $MAYAPY .\cli.py run_maya --gui --version 2024 | ConvertFrom-Json
@@ -36,18 +36,18 @@ $id = $gui.session_id
 ## Inspect, execute, and capture
 
 ```powershell
-& $MAYAPY .\cli.py status --session-id $id --include scene
+& $MAYAPY .\cli.py status --session-id $id
 & $MAYAPY .\cli.py exec_code --session-id $id "import maya.cmds as cmds; print(cmds.about(version=True))"
 & $MAYAPY .\cli.py capture_viewport --session-id $id --width 1280 --height 720
 ```
 
-Capture requires a GUI. To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
+Capture requires a GUI and outputs JPEG by default (or PNG when `--output` ends with `.png`). To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
 
 ```powershell
 & $MAYAPY .\cli.py exec_code --session-id $id --file D:/pipeline/check.py --arg=--summary --profile
 ```
 
-Run the shutdown command only when you no longer need the connection. GUI shutdown stops the Bridge only. Headless instances refuse to exit with unsaved changes. See [session lifecycle](./mcp-tools.md#maya_manage).
+Run the shutdown command only when you no longer need the connection. GUI shutdown stops the Bridge only. Headless instances refuse to exit with unsaved changes. See [session lifecycle](./mcp-tools.md#maya_session).
 
 ```powershell
 & $MAYAPY .\cli.py shutdown --session-id $id

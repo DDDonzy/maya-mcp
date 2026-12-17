@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import sys
 import traceback
@@ -21,17 +22,17 @@ if __name__ == "__main__":
 
 from maya_agent import __version__, client, config, launcher, protocol  # noqa: E402
 
-_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
 
 
 def _build_instructions():
     return (
-        "Use a known session_id directly; it identifies a Bridge, not a scene. Ask if ambiguous. "
-        "Batch checks, work and verification in native Maya Python. Print concise findings, counts "
-        "and up to 5 examples. Timeouts are in seconds. Never replay uncertain writes without verification. "
-        "Save as .ma unless asked otherwise.\n"
-        "Before first launch inspect maya_manage(action='config'); if uninitialized ask for a default version. "
-        "Attach open Maya in Script Editor (Python):\n"
+        "Find live Maya Bridges with maya_session(action='list'), or ask the user to right-click the plug button "
+        "when multiple windows are open. session_id identifies a Bridge, not a scene; before editing, verify the "
+        "target scene/nodes in the same maya_exec call. Batch checks and work in Maya Python, print concise "
+        "counts/samples, and prefer .ma when saving new files. After a timeout or cancellation, verify scene state "
+        "before retrying writes. Before first launch check maya_session(action='config'); if uninitialized, ask "
+        "which default version to use. To attach an already-open Maya, have the user run in Script Editor (Python):\n"
         f"import sys; sys.path.insert(0, {_PACKAGE_ROOT!r}); from maya_agent import agent_server; agent_server()"
     )
 
@@ -43,34 +44,42 @@ def _tool(name, description, properties, **schema):
 
 
 _STRING = {"type": "string"}
+_NONEMPTY = {"type": "string", "minLength": 1}
 _BOOL = {"type": "boolean"}
-_TIMEOUT = {"type": "number", "exclusiveMinimum": 0}
-_TARGET = {"session_id": _STRING, "timeout": _TIMEOUT}
+_TIMEOUT = {"type": "number", "exclusiveMinimum": 0, "description": "Timeout in seconds."}
+_TARGET = {"session_id": _NONEMPTY, "timeout": _TIMEOUT}
 
 TOOLS = [
-    _tool("maya_context", "Discover live sessions. Include scene details only for one target.", {
-        **_TARGET,
-        "include": {"type": "array", "items": {"type": "string", "enum": protocol.CONTEXT_FIELDS}},
-    }),
-    _tool("maya_manage",
-          "Config: get/set default version ('auto' or year). Start needs mode, returns session_id; "
-          "new unless reuse=true and mode/version match. Shutdown needs session_id; GUI stays open.", {
-              "action": {"type": "string", "enum": ["config", "start", "shutdown"]},
+    _tool("maya_session",
+          "Manage Maya sessions. list: find running Bridges (optional session_id). "
+          "config: inspect installed Maya versions or set default ('auto' or year). "
+          "start: launch Maya (mode required, returns session_id; pass version OR maya_path/mayapy_path, not both). "
+          "shutdown: stop a Bridge by session_id (GUI stays open; headless exits if saved).", {
+              "action": {"type": "string", "enum": ["list", "config", "start", "shutdown"]},
               **_TARGET, "mode": {"type": "string", "enum": ["gui", "headless"]},
-              "version": _STRING,
-              "reuse": _BOOL, "maya_path": _STRING, "mayapy_path": _STRING, "sync_mcp_config": _BOOL,
+              "version": _NONEMPTY,
+              "reuse": {"type": "boolean", "description": "Start only: reuse one matching live session (may keep its scene)."},
+              "maya_path": _NONEMPTY, "mayapy_path": _NONEMPTY,
+              "sync_mcp_config": {"type": "boolean", "description": "Config only: update repo mcp_config.json if present, not global client config."},
           }, required=["action"]),
-    _tool("maya_exec", "Run exactly one of code or UTF-8 file_path on Maya's main thread. "
-          "args only with file_path; profile adds timings and bytes.", {
-              **_TARGET, "code": _STRING, "file_path": _STRING,
-              "args": {"type": "array", "items": _STRING},
-              "undo_chunk": {"type": "boolean", "default": True}, "profile": _BOOL,
+    _tool("maya_exec",
+          "Run code or a UTF-8 file_path (not both) on Maya's main thread for scene queries or edits. "
+          "GUI auto-wraps in one undo chunk—never call undoInfo(openChunk/closeChunk). "
+          "args require file_path; profile adds timing metrics.", {
+              **_TARGET, "code": _NONEMPTY, "file_path": _NONEMPTY,
+              "args": {"type": "array", "items": _STRING}, "profile": _BOOL,
+          }, required=["session_id"]),
+    _tool("maya_capture_viewport",
+          "Capture one GUI viewport image (JPEG default; PNG via .png output_path). "
+          "Returns metadata; set return_image=true to view inline.", {
+              **_TARGET,
+              "output_path": {"type": "string", "minLength": 1,
+                              "description": "Optional .jpg/.jpeg or .png path (overwritten on success; other extensions rejected). Defaults to a unique temp .jpg."},
+              "camera": _NONEMPTY, "frame": {"type": "number"},
+              "width": {"type": "integer", "minimum": 1, "default": 1280},
+              "height": {"type": "integer", "minimum": 1, "default": 720},
+              "return_image": _BOOL,
           }),
-    _tool("maya_capture_viewport", "One GUI PNG. Returns metadata; request return_image for inline viewing.", {
-        **_TARGET, "output_path": _STRING, "camera": _STRING, "frame": {"type": "number"},
-        "width": {"type": "integer", "default": 1280}, "height": {"type": "integer", "default": 720},
-        "return_image": _BOOL,
-    }),
 ]
 
 
@@ -88,14 +97,18 @@ def _text_result(payload, *, is_error=False):
     return result
 
 
-def _manage(action, **params):
+def _session(action, **params):
     allowed = {
+        "list": {"session_id", "timeout"},
         "config": {"version", "sync_mcp_config"},
         "start": {"mode", "version", "reuse", "maya_path", "mayapy_path", "timeout"},
         "shutdown": {"session_id", "timeout"},
     }
     if params.keys() - allowed[action]:
         raise protocol.BadRequest("unexpected arguments for " + action)
+    if action == "list":
+        return client.list_sessions(session_id=params.get("session_id"),
+                                    timeout=params.get("timeout", protocol.DEFAULT_TIMEOUT))
     if action == "shutdown":
         return client.shutdown(params.get("session_id"), timeout=params.get("timeout", protocol.DEFAULT_TIMEOUT))
     if action == "start":
@@ -107,14 +120,15 @@ def _manage(action, **params):
     else:
         info = config.get_config_summary()
     result = {k: info[k] for k in ("initialized", "configured_version", "effective_version",
-                                   "configured_mayapy_path", "configured_maya_path", "mcp_config_synced")
+                                   "configured_mayapy_path", "configured_maya_path",
+                                   "config_saved", "mcp_config_synced", "sync_error", "resolution_error")
               if info.get(k) is not None}
     result["installed_versions"] = [item["version"] for item in info["installed_versions"]]
     return result
 
 
 def _exec(file_path=None, **params):
-    result = client.exec_code(code_file=file_path, **params)
+    result = client.exec_code(code_file=file_path, undo_chunk=True, **params)
     # Keep print and diagnostic samples; omit only empty envelope fields.
     data = {key: value for key, value in result.items()
             if key not in ("stdout", "logs", "error", "traceback") or value}
@@ -131,7 +145,8 @@ def _capture(return_image=False, **params):
         if not path.is_file():
             raise FileNotFoundError(str(path))
         if return_image:
-            result["content"].append({"type": "image", "mimeType": "image/png",
+            mime = "image/png" if info.get("format") == "png" or path.suffix.lower() == ".png" else "image/jpeg"
+            result["content"].append({"type": "image", "mimeType": mime,
                                       "data": base64.b64encode(path.read_bytes()).decode("ascii")})
     except OSError as exc:
         raise client.MayaExecError(str(exc), error_code="image_unavailable",
@@ -153,7 +168,10 @@ def _validate(schema, arguments):
         field = schema["properties"].get(key)
         if (not field or type(value) not in types[field["type"]]
                 or ("enum" in field and value not in field["enum"])
-                or (isinstance(value, str) and not value.strip())):
+                or (isinstance(value, str) and not value.strip())
+                or (field["type"] in ("integer", "number") and not math.isfinite(value))
+                or ("minimum" in field and value < field["minimum"])
+                or ("exclusiveMinimum" in field and value <= field["exclusiveMinimum"])):
             raise protocol.BadRequest("invalid " + key)
 
 
@@ -165,13 +183,15 @@ def _call_tool(name, arguments):
         _validate(tool["inputSchema"], arguments)
         if name == "maya_capture_viewport":
             return _capture(**arguments)
-        handler = {"maya_context": client.context, "maya_manage": _manage, "maya_exec": _exec}[name]
+        handler = {"maya_session": _session, "maya_exec": _exec}[name]
         return _text_result(handler(**arguments))
     except client.MayaExecError as exc:
         return _text_result(exc.details, is_error=True)
     except Exception as exc:
         error = {"error": str(exc)[:1024], "error_type": type(exc).__name__, "execution_state": "unknown"}
-        if isinstance(exc, (protocol.BadRequest, FileNotFoundError)):
+        if isinstance(exc, config.ConfigError):
+            error.update(error_code="config_error", execution_state="not_started")
+        elif isinstance(exc, (protocol.BadRequest, FileNotFoundError)):
             error.update(error_code=protocol.ERR_BAD_REQUEST, execution_state="not_started")
         elif isinstance(exc, TimeoutError):
             error["error_code"] = protocol.ERR_TIMEOUT
@@ -204,7 +224,7 @@ def _handle_request(req):
     if method == "initialize":
         req_ver = params.get("protocolVersion") if isinstance(params, dict) else None
         return _success(req_id, {
-            "protocolVersion": req_ver if req_ver in _SUPPORTED_PROTOCOLS else "2024-11-05",
+            "protocolVersion": req_ver if req_ver in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0],
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "maya-agent", "version": __version__},
             "instructions": _build_instructions(),

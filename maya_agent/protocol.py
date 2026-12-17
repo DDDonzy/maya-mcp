@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 from enum import IntEnum
 
@@ -38,7 +39,6 @@ ERR_EXECUTION = "execution_error"
 
 # Default per-request execution timeout, in seconds.
 DEFAULT_TIMEOUT = 30.0
-CONTEXT_FIELDS = ("scene", "selection", "timeline", "units")
 
 # MCommandMessage type int -> log level string. DISPLAY (1) is deliberately
 # absent: it is aggregated into ``stdout`` instead of the leveled ``logs``.
@@ -76,12 +76,6 @@ def parse_port(value):
     """A registered endpoint must already have a real, nonzero port."""
     if type(value) is not int or not 1 <= value <= 65535:
         raise BadRequest("invalid TCP port")
-    return value
-
-
-def parse_include(value):
-    if not isinstance(value, list) or any(item not in CONTEXT_FIELDS for item in value):
-        raise BadRequest("'include' must be a list of: " + ", ".join(CONTEXT_FIELDS))
     return value
 
 
@@ -124,8 +118,12 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
         raise BadRequest("request body must be a JSON object")
 
     output_path = body.get("output_path")
-    if output_path is not None and (not isinstance(output_path, str) or not output_path.strip()):
-        raise BadRequest("'output_path' must be a non-empty string or null")
+    if output_path is not None:
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise BadRequest("'output_path' must be a non-empty string or null")
+        ext = os.path.splitext(output_path.strip())[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png"):
+            raise BadRequest("'output_path' must end with .jpg, .jpeg, or .png")
 
     width = body.get("width", 1280)
     height = body.get("height", 720)

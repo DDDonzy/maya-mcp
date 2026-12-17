@@ -151,6 +151,14 @@ class CommandOutputCapture:
                           traceback=trace)
             if outcome.exit_code is not None:
                 result["exit_code"] = outcome.exit_code
+        if outcome.undo_opened is False:
+            result["undo_opened"] = False
+        if outcome.undo_closed is False:
+            result["undo_closed"] = False
+        if outcome.undo_error:
+            result["undo_error"] = outcome.undo_error[:512]
+        if self._counts.get("error"):
+            result["error_log_count"] = self._counts["error"]
         if self._file or self._file_error:
             result.update(truncated=True, stdout_chars=self._stdout_chars,
                           log_counts=dict(self._counts))

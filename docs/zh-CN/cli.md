@@ -26,7 +26,7 @@ $MAYAPY = "C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe"
 $id = "m_0123456789abcdef0123456789abcdef"
 ```
 
-**另开窗口**：如果需要独立场景，改用以下命令启动新实例并取得 ID。省略 `--gui` 会启动 Headless。仅在允许沿用场景时才使用 `--reuse`。
+**另开窗口**：如果需要独立场景，改用以下命令启动新实例并取得 ID。省略 `--gui` 会启动 Headless。`--version` 与自定义路径（`--maya` / `--mayapy`）二选一，不可同时传入。仅在允许沿用场景时才使用 `--reuse`。
 
 ```powershell
 $gui = & $MAYAPY .\cli.py run_maya --gui --version 2024 | ConvertFrom-Json
@@ -36,18 +36,18 @@ $id = $gui.session_id
 ## 查询、执行和截图
 
 ```powershell
-& $MAYAPY .\cli.py status --session-id $id --include scene
+& $MAYAPY .\cli.py status --session-id $id
 & $MAYAPY .\cli.py exec_code --session-id $id "import maya.cmds as cmds; print(cmds.about(version=True))"
 & $MAYAPY .\cli.py capture_viewport --session-id $id --width 1280 --height 720
 ```
 
-截图仅适用于 GUI。要执行本地 UTF-8 脚本，替换下方文件路径；每个参数使用一个 `--arg`，`--profile` 额外返回耗时和结果大小。
+截图仅适用于 GUI，默认输出压缩 JPEG（`--output` 以 `.png` 结尾时输出 PNG）。要执行本地 UTF-8 脚本，替换下方文件路径；每个参数使用一个 `--arg`，`--profile` 额外返回耗时和结果大小。
 
 ```powershell
 & $MAYAPY .\cli.py exec_code --session-id $id --file D:/pipeline/check.py --arg=--summary --profile
 ```
 
-仅在不再需要连接时执行关闭命令。GUI 只停止 Bridge，Headless 若有未保存修改则拒绝退出。详见[会话生命周期](./mcp-tools.md#maya_manage)。
+仅在不再需要连接时执行关闭命令。GUI 只停止 Bridge，Headless 若有未保存修改则拒绝退出。详见[会话生命周期](./mcp-tools.md#maya_session)。
 
 ```powershell
 & $MAYAPY .\cli.py shutdown --session-id $id

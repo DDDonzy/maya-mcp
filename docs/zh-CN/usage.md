@@ -5,7 +5,7 @@
 安装 MCP 服务后，AI 客户端能列出工具，但还没有连接到你的场景。**Bridge** 是在 Maya 进程内运行的本地服务。先决定要用哪个 Maya：
 
 - **继续使用已打开的窗口**：查看底部命令行、Script Editor 左侧的 ![插头](../../plug-ins/icons/bridge.svg) 按钮。灰灯时左键启动，绿灯时已可使用。没有按钮时，按下方步骤首次接入。
-- **新建 GUI 或 Headless 实例**：让 AI [启动 Maya](./mcp-tools.md#maya_manage)。新实例会启动自己的 Bridge，无需在 Script Editor 中执行代码。
+- **新建 GUI 或 Headless 实例**：让 AI [启动 Maya](./mcp-tools.md#maya_session)。新实例会启动自己的 Bridge，无需在 Script Editor 中执行代码。
 
 ## 首次接入已打开的窗口
 
@@ -22,7 +22,7 @@ from maya_agent import agent_server
 agent_server()
 ```
 
-看到 `[maya_agent] ready session_id=m_...` 即表示 Bridge 已启动。让 AI 调用 `maya_context()` 即可发现该窗口。已有连接时不要重复运行 `agent_server()`。
+看到 `[maya_agent] ready session_id=m_...` 即表示 Bridge 已启动。让 AI 调用 `maya_session(action="list")` 即可发现该窗口。已有连接时不要重复运行 `agent_server()`。
 
 如果打开了多个 Maya，右键点击目标窗口的插头，将复制的内容发给 AI，例如：
 
@@ -59,9 +59,18 @@ run_path(r"D:\tools\maya-mcp\plug-ins\ui_installer.py")["install"](manual=True)
 
 如果自定义布局使插件找不到 Script Editor 按钮，插件会提示并跳过布局修改。仍可用首次接入脚本单独启动 Bridge。
 
-## 从旧版升级
+## 从 1.x 升级到 2.0.0
 
-重启 MCP 客户端并重新接入新版 Bridge。删除旧启动命令和脚本中的端口参数，改用 `maya_context()` 或 CLI 的 `status` 发现实例，再用 `session_id` 或 `--session-id` 指定目标。旧版 `config.json` 中的 `port` 会被忽略，下次显式保存版本时移除。
+重启 MCP 客户端并重新接入新版 Bridge。删除旧启动命令和脚本中的端口参数。服务版本号现为 `2.0.0`，本机默认配置改为保存在已加入 `.gitignore` 的 `config.local.json`（仍兼容读取旧版 `config.json` 并在下次保存时迁移，同时忽略并清理遗留的 `port` 键）。
+
+| 1.x 接口 | 2.0.0 接口 | 关键变化 |
+| --- | --- | --- |
+| `maya_config` | `maya_session(action="config", ...)` | 不传 `version` 只读、传 `version` 写入；分离报告 `config_saved` 与 `sync_error` |
+| `maya_status` | `maya_session(action="list", ...)` | 列举在线会话；部分超时时返回 `incomplete` / `unreachable` |
+| `maya_start` | `maya_session(action="start", mode=...)` | 必须显式传 `mode`；`version` 与自定义路径互斥；默认新建，`reuse=True` 按需复用 |
+| `maya_shutdown` | `maya_session(action="shutdown", session_id=...)` | 必须传 `session_id`；GUI 保持打开；有未保存修改的 Headless 拒绝退出 |
+| `maya_exec_code` / `maya_exec_file` | `maya_exec(session_id=..., ...)` | 合并为同一入口；`session_id` 必填；兼顾场景查询与编辑；GUI 强制自动包裹单个撤销块 |
+| `maya_capture_viewport` | `maya_capture_viewport(...)` | 按 `session_id` 选 GUI；纯 OpenMaya `M3dView`/`MImage` API 截屏；默认压缩 JPEG，支持 `.png` |
 
 ## 测量接入耗时
 

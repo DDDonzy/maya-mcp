@@ -91,26 +91,6 @@ def _targeted(handler):
     return checked
 
 
-def _read_context(include):
-    import maya.cmds as cmds
-
-    result = {}
-    if "scene" in include:
-        result["scene"] = {"path": cmds.file(query=True, sceneName=True) or "",
-                           "modified": bool(cmds.file(query=True, modified=True))}
-    if "selection" in include:
-        selected = cmds.ls(selection=True, long=True) or []
-        result["selection"] = {"count": len(selected), "sample": selected[:5]}
-    if "timeline" in include:
-        result["timeline"] = {"current": cmds.currentTime(query=True),
-                              "min": cmds.playbackOptions(query=True, minTime=True),
-                              "max": cmds.playbackOptions(query=True, maxTime=True)}
-    if "units" in include:
-        result["units"] = {key: cmds.currentUnit(query=True, **{key: True})
-                           for key in ("linear", "angle", "time")}
-    return result
-
-
 class MayaAgentServer:
     def __init__(self, *, dispatch=None):
         self.port = None
@@ -347,13 +327,6 @@ class MayaAgentServer:
 
         return 200, dict(ok=True, **self._run_callable_on_main(self._schedule, capture, timeout))
 
-    @_targeted
-    def handle_context(self, body):
-        include = protocol.parse_include(body.get("include", []))
-        timeout = protocol.parse_timeout(body.get("timeout", protocol.DEFAULT_TIMEOUT))
-        result = self._run_callable_on_main(self._schedule, lambda: _read_context(include), timeout)
-        return 200, dict(ok=True, **result)
-
     def handle_health(self):
         return 200, dict(self._identity(), ok=not self._closing, server_version=__version__,
                          busy=self._exec_lock.locked())
@@ -377,7 +350,7 @@ class MayaAgentServer:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     routes = {"/exec": "handle_exec", "/capture_viewport": "handle_capture_viewport",
-              "/context": "handle_context", "/shutdown": "handle_shutdown"}
+              "/shutdown": "handle_shutdown"}
 
     def _send(self, status, obj):
         try:

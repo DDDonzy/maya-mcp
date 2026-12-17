@@ -25,7 +25,7 @@ CLI 或 Python ─────────────────────�
 | [maya_agent/](../../maya_agent/) | 配置、启动、会话登记、通信、执行和视口截图 |
 | [plug-ins/](../../plug-ins/) | Maya 插件入口、按钮、图标和自动安装 |
 | [mcp_config.example.json](../../mcp_config.example.json) | MCP 客户端配置模板 |
-| [config.json](../../config.json) | 默认 Maya 版本或程序路径 |
+| [config.example.json](../../config.example.json) | 默认 Maya 版本配置模板（本机配置保存在 `.gitignore` 的 `config.local.json`） |
 | [tests/](../../tests/) | 离线回归测试 |
 | [docs/](../) | [中文使用指南](./usage.md)和[英文使用指南](../en/usage.md) |
 

@@ -16,9 +16,12 @@ _EXEC_ENTRY_NAME = "run_user_code"
 
 
 class ExecOutcome:
-    """Result of executing one snippet: an error trace, or nothing."""
+    """Result of executing one snippet: an error trace, undo warnings, or nothing."""
 
-    __slots__ = ("error", "error_type", "traceback", "exit_code", "execution_state")
+    __slots__ = (
+        "error", "error_type", "traceback", "exit_code", "execution_state",
+        "undo_opened", "undo_closed", "undo_error",
+    )
 
     def __init__(self):
         self.error = None
@@ -26,6 +29,9 @@ class ExecOutcome:
         self.traceback = None
         self.exit_code = None
         self.execution_state = None
+        self.undo_opened = None
+        self.undo_closed = None
+        self.undo_error = None
 
 
 def _trim_internal_frames(tb):
@@ -80,14 +86,15 @@ def run_user_code(
     chunk_opened = False
     started = False
     try:
-        compiled = compile(code, filename, "exec")
+        compiled = compile(code, filename, "exec", dont_inherit=True)
         if is_gui and undo_chunk:
             try:
                 import maya.cmds as cmds
                 cmds.undoInfo(openChunk=True, chunkName="maya_agent:%s" % os.path.basename(filename))
                 chunk_opened = True
-            except Exception:
-                pass
+            except Exception as exc:
+                out.undo_opened = False
+                out.undo_error = "openChunk failed: %s: %s" % (type(exc).__name__, exc)
         # A nested exec() or import can raise SyntaxError after earlier writes.
         started = True
         exec(compiled, g, g)
@@ -109,8 +116,9 @@ def run_user_code(
             try:
                 import maya.cmds as cmds
                 cmds.undoInfo(closeChunk=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                out.undo_closed = False
+                out.undo_error = "closeChunk failed: %s: %s" % (type(exc).__name__, exc)
         if had_file:
             g["__file__"] = saved_file
         else:

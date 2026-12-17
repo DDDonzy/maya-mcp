@@ -20,7 +20,7 @@ def _execute(args):
                         timeout=args.timeout, gui=args.gui, reuse=args.reuse)
     target = dict(session_id=args.session_id, timeout=args.timeout)
     if args.cmd == "status":
-        return client.context(include=args.include, **target)
+        return client.list_sessions(**target)
     if args.cmd == "exec_code":
         return client.exec_code(code_file=args.file, code=args.code, args=args.arg,
                                 undo_chunk=not args.no_undo, profile=args.profile, **target)
@@ -50,10 +50,10 @@ def _build_parser() -> argparse.ArgumentParser:
     rn = sub.add_parser("run_maya", help="spawn a Maya + server (headless by default, or --gui)")
     rn.add_argument("--reuse", action="store_true", help="allow one matching mode and version")
     rn.add_argument("--version", help="Maya version year (e.g. 2024, 2027); defaults to config or latest")
-    rn.add_argument("--mayapy", help="mayapy.exe path (overrides --version and config)")
+    rn.add_argument("--mayapy", help="mayapy.exe path (cannot be combined with --version)")
     rn.add_argument("--gui", action="store_true",
                     help="launch interactive GUI Maya (maya.exe) instead of headless mayapy")
-    rn.add_argument("--maya", help="maya.exe path (overrides --version and config, used with --gui)")
+    rn.add_argument("--maya", help="maya.exe path (used with --gui; cannot be combined with --version)")
     rn.add_argument("--timeout", type=float, default=120.0,
                     help="seconds to wait for the server (default %(default)s)")
 
@@ -63,10 +63,9 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="do not update mcp_config.json when changing version")
 
     st = sub.add_parser("status", help="discover live sessions or inspect one")
-    st.add_argument("--include", choices=protocol.CONTEXT_FIELDS, action="append")
 
     cv = sub.add_parser("capture_viewport", help="capture GUI Maya viewport screenshot (JSON)")
-    cv.add_argument("--output", help="output PNG path (default in OS temp)")
+    cv.add_argument("--output", help="output .jpg/.jpeg or .png path (default unique temp .jpg)")
     cv.add_argument("--width", type=int, default=1280,
                     help="image width in pixels (default %(default)s)")
     cv.add_argument("--height", type=int, default=720,
@@ -82,6 +81,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _write_json(payload) -> None:
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("_", "-")
+    utf8_stream = not enc or enc in ("utf-8", "utf8", "utf-8-sig")
+    text = json.dumps(payload, ensure_ascii=not utf8_stream) + "\n"
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def _write_stderr(text: str) -> None:
+    line = text + "\n"
+    try:
+        sys.stderr.write(line)
+    except UnicodeEncodeError:
+        sys.stderr.write(line.encode("ascii", errors="backslashreplace").decode("ascii"))
+    sys.stderr.flush()
+
+
 def main(argv=None) -> int:
     p = _build_parser()
     args = p.parse_args(argv)
@@ -93,12 +112,12 @@ def main(argv=None) -> int:
     try:
         result = _execute(args)
     except client.MayaExecError as exc:
-        print(json.dumps(exc.details, ensure_ascii=False))
+        _write_json(exc.details)
         return 3 if isinstance(exc, client.ServerNotRunning) else 4
     except Exception as exc:
-        print("[%s] %s: %s" % (args.cmd, type(exc).__name__, exc), file=sys.stderr)
+        _write_stderr("[%s] %s: %s" % (args.cmd, type(exc).__name__, exc))
         return 1
-    print(json.dumps(result, ensure_ascii=False))
+    _write_json(result)
     return 3 if result.get("sessions") == [] else 0
 
 

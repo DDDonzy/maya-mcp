@@ -127,25 +127,38 @@ def run_maya(
 ) -> dict:
     """Start an independent Maya and return its verified session."""
     timeout = protocol.parse_timeout(timeout)
-    if str(version).strip().lower() in ("auto", "latest"):
-        latest = config.find_maya_installation()
-        if not latest:
-            raise FileNotFoundError("no installed Maya version found")
-        version = latest["version"]
     if not isinstance(gui, bool) or not isinstance(reuse, bool):
         raise protocol.BadRequest("gui and reuse must be booleans")
     if (gui and mayapy_path) or (not gui and maya_path):
         raise protocol.BadRequest("executable path does not match requested mode")
     mode = "gui" if gui else "headless"
     path = maya_path if gui else mayapy_path
+    if path and version is not None:
+        raise protocol.BadRequest("specify either version or an executable path, not both")
+    if version is not None and str(version).strip().lower() in ("auto", "latest"):
+        latest = config.find_maya_installation()
+        if not latest:
+            raise FileNotFoundError("no installed Maya version found")
+        version = latest["version"]
     expected = _expected_version(version, path)
     if reuse:
         if not expected or path:
             raise protocol.BadRequest("reuse requires a known version without a custom path")
-        matches = [item for item in client.sessions()
+        live, unreachable = client._discover()
+        matches = [item for item in live
                    if item["mode"] == mode and _version_matches(item["version"], expected)]
+        unknown = [item for item in unreachable
+                   if item["mode"] == mode and _version_matches(item["version"], expected)]
+        if unknown:
+            raise client.MayaExecError(
+                "discovery incomplete; check sessions before reusing",
+                error_code="ambiguous_session", execution_state="not_started",
+                incomplete=True,
+                candidates=[{k: item[k] for k in ("session_id", "mode", "version")} for item in matches],
+                unreachable=[{k: item[k] for k in ("session_id", "mode", "version")} for item in unknown],
+            )
         if matches:
-            return dict(client.single_session(matches), reused=True)
+            return dict(client._session_info(client.single_session(matches)), reused=True)
 
     resolve = config.get_maya_gui_path if gui else config.get_mayapy_path
     executable = Path(path or resolve(version=version))
@@ -182,8 +195,12 @@ def run_maya(
         if matches:
             session = client.single_session(matches)
             if session["mode"] != mode or not _version_matches(session["version"], expected):
-                raise RuntimeError("unexpected Maya identity after launch: %s (%s %s)"
-                                   % (session["session_id"], session["mode"], session["version"]))
+                raise client.MayaExecError(
+                    "unexpected Maya identity after launch: %s (%s %s)"
+                    % (session["session_id"], session["mode"], session["version"]),
+                    error_code="unexpected_session", execution_state="completed",
+                    session=session,
+                )
             return session
         if process is not None and process.poll() is not None:
             raise RuntimeError("Maya exited during startup (see %s)" % log)

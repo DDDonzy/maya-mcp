@@ -27,16 +27,18 @@ class Stdio(OfflineCase):
                                       capture_output=True, timeout=10, check=True)
                 self.assertEqual(proc.stdout.strip(), b"[]")
 
-    def test_real_stdio_four_tool_surface_and_framing(self):
+    def test_real_stdio_three_tool_surface_and_framing(self):
         frames = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
             {"id": 3, "method": "ping"},
         ]
-        for name, args in (("maya_context", {}), ("maya_manage", {"action": "shutdown"}),
-                           ("maya_exec", {"code": "pass", "file_path": "x.py"}),
-                           ("maya_capture_viewport", {"return_image": "false"}), ("maya_status", {})):
+        for name, args in (("maya_session", {"action": "list"}),
+                           ("maya_session", {"action": "shutdown"}),
+                           ("maya_exec", {"session_id": "m_" + "0" * 32, "code": "pass", "file_path": "x.py"}),
+                           ("maya_capture_viewport", {"return_image": "false"}),
+                           ("maya_status", {}), ("maya_context", {}), ("maya_manage", {})):
             frames.append({"id": len(frames), "method": "tools/call", "params": {"name": name, "arguments": args}})
         raw = b"".join(json.dumps(dict(f, jsonrpc="2.0")).encode() + b"\n" for f in frames)
         env = dict(os.environ, TEMP=str(self.tmp), TMP=str(self.tmp), TMPDIR=str(self.tmp))
@@ -45,34 +47,59 @@ class Stdio(OfflineCase):
         self.assertEqual(proc.stderr, b"")
         lines = proc.stdout.splitlines()
         answers = [json.loads(line) for line in lines]
-        self.assertEqual([reply["id"] for reply in answers], list(range(1, 9)))
+        self.assertEqual([reply["id"] for reply in answers], list(range(1, 11)))
         self.assertEqual(answers[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], "2.0.0")
         self.assertLess(len(answers[0]["result"]["instructions"].encode()), 900)
         self.assertLess(len(lines[1]), 4000)
         self.assertEqual([tool["name"] for tool in answers[1]["result"]["tools"]],
-                         ["maya_context", "maya_manage", "maya_exec", "maya_capture_viewport"])
+                         ["maya_session", "maya_exec", "maya_capture_viewport"])
         for tool in answers[1]["result"]["tools"]:
             self.assertNotIn("port", tool["inputSchema"]["properties"])
             self.assertNotRegex(tool["description"], r"\bport\b")
-        schema = answers[1]["result"]["tools"][2]["inputSchema"]
+        schema = answers[1]["result"]["tools"][1]["inputSchema"]
         self.assertEqual(schema["type"], "object")
-        self.assertEqual(set(schema), {"type", "properties", "additionalProperties"})
+        self.assertEqual(set(schema), {"type", "properties", "additionalProperties", "required"})
+        self.assertEqual(schema["required"], ["session_id"])
+        self.assertNotIn("undo_chunk", schema["properties"])
         self.assertFalse(schema["additionalProperties"])
+        cap_props = answers[1]["result"]["tools"][2]["inputSchema"]["properties"]
+        self.assertEqual(cap_props["width"]["minimum"], 1)
+        self.assertEqual(cap_props["height"]["minimum"], 1)
+        self.assertEqual(cap_props["session_id"]["minLength"], 1)
         self.assertEqual(answers[2]["result"], {})
         self.assertEqual(answers[3]["result"]["content"][0]["text"], '{"sessions":[]}')
         self.assertTrue(all(reply["result"]["isError"] for reply in answers[4:7]))
-        self.assertEqual(answers[-1]["error"]["code"], -32602)
+        self.assertTrue(all(reply["error"]["code"] == -32602 for reply in answers[7:]))
 
-    def test_all_four_tools_via_in_memory_stdio(self):
+    def test_protocol_negotiation_and_schema_bounds(self):
+        for requested, expected in (("2025-11-25", "2025-06-18"), ("2025-06-18", "2025-06-18"),
+                                    ("2025-03-26", "2025-06-18"), ("2024-11-05", "2024-11-05")):
+            reply = mcp_server._handle_request({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": requested},
+            })
+            self.assertEqual(reply["result"]["protocolVersion"], expected)
+        for name, bad in (("maya_capture_viewport", {"width": 0}),
+                          ("maya_capture_viewport", {"height": -5}),
+                          ("maya_session", {"action": "list", "session_id": ""}),
+                          ("maya_session", {"action": "list", "mode": "gui"}),
+                          ("maya_exec", {"code": "pass"})):
+            err = self.tool(name, error=True, **bad)
+            self.assertEqual((err["error_code"], err["execution_state"]), ("bad_request", "not_started"))
+        self.request.assert_not_called()
+
+    def test_all_three_tools_via_in_memory_stdio(self):
         sid = self.attach().session_id
         self.cmds.file.return_value = False
-        image = self.tmp / "capture.png"
+        image = self.tmp / "capture.jpg"
         image.touch()
         self.replace(viewport, "capture_active_viewport", return_value={"path": str(image)})
         frames = []
-        for name, args in (("maya_context", {}), ("maya_exec", {"session_id": sid, "code": "print('OK')"}),
+        for name, args in (("maya_session", {"action": "list"}),
+                           ("maya_exec", {"session_id": sid, "code": "print('OK')"}),
                            ("maya_capture_viewport", {"session_id": sid}),
-                           ("maya_manage", {"session_id": sid, "action": "shutdown"})):
+                           ("maya_session", {"session_id": sid, "action": "shutdown"})):
             frame = {"jsonrpc": "2.0", "method": "tools/call", "id": len(frames),
                      "params": {"name": name, "arguments": args}}
             frames.append(json.dumps(frame).encode() + b"\n")
@@ -82,7 +109,7 @@ class Stdio(OfflineCase):
         results = [json.loads(json.loads(line)["result"]["content"][0]["text"])
                    for line in output.getvalue().splitlines()]
         self.assertEqual(results[0]["sessions"][0]["session_id"], sid)
-        self.assertEqual(results[1], {"ok": True, "stdout": "OK"})
+        self.assertEqual(results[1], {"ok": True, "stdout": "OK", "session_id": sid})
         self.assertEqual(results[2]["path"], str(image))
         self.assertEqual(results[3]["status"], "accepted")
 
@@ -99,10 +126,11 @@ class Stdio(OfflineCase):
 
     def test_port_cannot_select_a_session_or_change_config(self):
         bridge = self.attach()
-        for name, params in (("maya_context", {}), ("maya_manage", {"action": "config"}),
-                             ("maya_manage", {"action": "start", "mode": "gui"}),
-                             ("maya_manage", {"action": "shutdown", "session_id": bridge.session_id}),
-                             ("maya_exec", {"code": "pass"}), ("maya_capture_viewport", {})):
+        for name, params in (("maya_session", {"action": "list"}), ("maya_session", {"action": "config"}),
+                             ("maya_session", {"action": "start", "mode": "gui"}),
+                             ("maya_session", {"action": "shutdown", "session_id": bridge.session_id}),
+                             ("maya_exec", {"session_id": bridge.session_id, "code": "pass"}),
+                             ("maya_capture_viewport", {})):
             with self.subTest(name=name, params=params):
                 failure = self.tool(name, error=True, port=bridge.port, **params)
                 self.assertEqual(failure["error_code"], "bad_request")
@@ -120,7 +148,7 @@ class Stdio(OfflineCase):
     def test_config_is_compact_and_writes_only_on_explicit_update(self):
         self.installs.return_value = [dict(version="2024", mayapy=str(self.tmp / "mayapy.exe"),
                                             maya=str(self.tmp / "maya.exe"))]
-        first = self.tool("maya_manage", action="config")
+        first = self.tool("maya_session", action="config")
         self.assertFalse(first["initialized"])
         self.assertEqual(first["installed_versions"], ["2024"])
         self.assertFalse(config.PROJECT_CONFIG_PATH.exists())
@@ -129,12 +157,61 @@ class Stdio(OfflineCase):
         config.PROJECT_CONFIG_PATH.write_text(legacy, encoding="utf-8")
         self.assertNotIn("port", self.cli("config")[1])
         self.assertEqual(config.PROJECT_CONFIG_PATH.read_text(encoding="utf-8"), legacy)
-        saved = self.tool("maya_manage", action="config", version="2024", sync_mcp_config=False)
+        saved = self.tool("maya_session", action="config", version="2024", sync_mcp_config=False)
         self.assertTrue(saved["initialized"])
         self.assertNotIn("port", saved)
         written = json.loads(config.PROJECT_CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual(written, {"maya_version": "2024", "other": "keep"})
+        self.assertTrue(saved["config_saved"])
         self.assertFalse(config.MCP_CONFIG_PATH.exists())
-        self.tool("maya_manage", action="start", error=True)
-        self.tool("maya_manage", action="config", mode="gui", error=True)
+        self.tool("maya_session", action="start", error=True)
+        self.tool("maya_session", action="config", mode="gui", error=True)
         self.request.assert_not_called()
+
+    def test_config_bom_legacy_corrupt_uninstalled_and_sync_failure(self):
+        exe23 = self.tmp / "m23" / "mayapy.exe"
+        exe24 = self.tmp / "m24" / "mayapy.exe"
+        exe23.parent.mkdir()
+        exe24.parent.mkdir()
+        exe23.touch()
+        exe24.touch()
+        self.installs.return_value = [
+            dict(version="2024", mayapy=str(exe24), maya=str(exe24.with_name("maya.exe"))),
+            dict(version="2023", mayapy=str(exe23), maya=str(exe23.with_name("maya.exe"))),
+        ]
+        # 1. UTF-8 BOM in legacy config.json is read properly; save migrates to config.local.json keeping extras.
+        config.LEGACY_CONFIG_PATH.write_bytes(
+            '{"maya_version":"2023","studio":"keep"}'.encode("utf-8-sig")
+        )
+        read = self.tool("maya_session", action="config")
+        self.assertTrue(read["initialized"])
+        self.assertEqual((read["configured_version"], read["effective_version"]), ("2023", "2023"))
+        saved = self.tool("maya_session", action="config", version="2024", sync_mcp_config=False)
+        self.assertTrue(saved["config_saved"])
+        self.assertEqual(json.loads(config.PROJECT_CONFIG_PATH.read_text(encoding="utf-8")),
+                         {"maya_version": "2024", "studio": "keep"})
+
+        # 2. Secondary mcp_config.json sync failure reports config_saved=True + sync_error, never not_started.
+        config.MCP_CONFIG_PATH.write_text("{broken json", encoding="utf-8")
+        synced = self.tool("maya_session", action="config", version="2023", sync_mcp_config=True)
+        self.assertTrue(synced["config_saved"])
+        self.assertFalse(synced["mcp_config_synced"])
+        self.assertIn("sync_error", synced)
+        self.assertEqual(json.loads(config.PROJECT_CONFIG_PATH.read_text(encoding="utf-8"))["maya_version"], "2023")
+
+        # 3. Uninstalled configured version still returns structured installed_versions + resolution_error.
+        self.installs.return_value = [dict(version="2024", mayapy=str(exe24), maya=str(exe24.with_name("maya.exe")))]
+        uninstalled = self.tool("maya_session", action="config")
+        self.assertTrue(uninstalled["initialized"])
+        self.assertEqual(uninstalled["configured_version"], "2023")
+        self.assertEqual(uninstalled["installed_versions"], ["2024"])
+        self.assertIn("resolution_error", uninstalled)
+
+        # 4. Corrupt or non-object config raises config_error and refuses to overwrite.
+        for bad in ("{not valid", '["list"]'):
+            config.PROJECT_CONFIG_PATH.write_text(bad, encoding="utf-8")
+            err = self.tool("maya_session", error=True, action="config")
+            self.assertEqual((err["error_code"], err["execution_state"]), ("config_error", "not_started"))
+            save_err = self.tool("maya_session", error=True, action="config", version="2024")
+            self.assertEqual((save_err["error_code"], save_err["execution_state"]), ("config_error", "not_started"))
+            self.assertEqual(config.PROJECT_CONFIG_PATH.read_text(encoding="utf-8"), bad)

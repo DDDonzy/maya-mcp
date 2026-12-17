@@ -25,7 +25,7 @@ CLI or Python -------------------------------+
 | [maya_agent/](../../maya_agent/) | Configuration, launching, session registry, transport, execution, and viewport capture |
 | [plug-ins/](../../plug-ins/) | Maya plug-in entry point, button, icons, and installer |
 | [mcp_config.example.json](../../mcp_config.example.json) | MCP client configuration template |
-| [config.json](../../config.json) | Default Maya version or executable path |
+| [config.example.json](../../config.example.json) | Default Maya version template (local overrides live in git-ignored `config.local.json`) |
 | [tests/](../../tests/) | Offline regression tests |
 | [docs/](../) | Guides in [English](./usage.md) and [Chinese](../zh-CN/usage.md) |
 

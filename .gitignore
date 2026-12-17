@@ -1,4 +1,5 @@
 __pycache__/
 *.py[cod]
 *.log
+config.local.json
 mcp_config.json

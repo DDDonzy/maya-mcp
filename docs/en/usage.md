@@ -5,7 +5,7 @@
 Installing the MCP server makes the tools available to your AI client. It does not connect the client to a scene. The **Bridge** is a local service that runs inside a Maya process. Choose which Maya instance to use:
 
 - **Work in an open window:** Look for the ![plug](../../plug-ins/icons/bridge.svg) button to the left of the Script Editor button on Maya's command line. Click it if the light is gray. Green means the Bridge is already running. If the button is missing, follow the first-time setup below.
-- **Start a new GUI or headless instance:** Ask your AI client to [launch Maya](./mcp-tools.md#maya_manage). The new instance starts its own Bridge. You do not need to run a script in Maya.
+- **Start a new GUI or headless instance:** Ask your AI client to [launch Maya](./mcp-tools.md#maya_session). The new instance starts its own Bridge. You do not need to run a script in Maya.
 
 ## Connect an open window for the first time
 
@@ -22,7 +22,7 @@ from maya_agent import agent_server
 agent_server()
 ```
 
-When you see `[maya_agent] ready session_id=m_...`, the Bridge is running. Your AI client can now discover the window with `maya_context()`. Do not call `agent_server()` again while the Bridge is running.
+When you see `[maya_agent] ready session_id=m_...`, the Bridge is running. Your AI client can now discover the window with `maya_session(action="list")`. Do not call `agent_server()` again while the Bridge is running.
 
 If you have several Maya windows open, right-click the plug in the target window and paste the copied text into your AI client. For example:
 
@@ -59,9 +59,18 @@ run_path(r"D:\tools\maya-mcp\plug-ins\ui_installer.py")["install"](manual=True)
 
 If a custom layout hides the Script Editor button from the plug-in, the plug-in warns you and leaves the layout alone. You can still start the Bridge with the first-time setup script.
 
-## Upgrade from a port-based version
+## Upgrade from 1.x to 2.0.0
 
-Restart the MCP client and reconnect using the updated Bridge. Remove port arguments from scripts and launch commands. Discover sessions with `maya_context()` or the CLI `status` command, then target one with `session_id` or `--session-id`. The old `port` key in `config.json` is ignored and removed the next time you explicitly save a version.
+Restart the MCP client and reconnect using the updated Bridge. Remove port arguments from scripts and launch commands. `serverInfo.version` is now `2.0.0`, and local defaults are stored in git-ignored `config.local.json` (existing `config.json` files are still read on fallback and migrated on the next save, dropping any legacy `port` key).
+
+| 1.x tool | 2.0.0 tool | Key changes |
+| --- | --- | --- |
+| `maya_config` | `maya_session(action="config", ...)` | Read without `version`, write with `version`; reports `config_saved` and `sync_error` separately |
+| `maya_status` | `maya_session(action="list", ...)` | Lists live sessions and reports `incomplete` / `unreachable` when discovery partially times out |
+| `maya_start` | `maya_session(action="start", mode=...)` | Explicit `mode`; `version` and executable path are mutually exclusive; `reuse=True` opt-in |
+| `maya_shutdown` | `maya_session(action="shutdown", session_id=...)` | Requires `session_id`; GUI stays open; dirty headless refuses |
+| `maya_exec_code` / `maya_exec_file` | `maya_exec(session_id=..., ...)` | Merged into one tool; `session_id` required; used for both scene inspection and edits; GUI auto-wraps in one undo chunk |
+| `maya_capture_viewport` | `maya_capture_viewport(...)` | Selects GUI by `session_id`; pure OpenMaya `M3dView`/`MImage` API; JPEG default (quality 85), PNG via `.png` |
 
 ## Measure connection time
 

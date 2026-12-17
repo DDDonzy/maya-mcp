@@ -22,7 +22,7 @@ from __future__ import annotations
 import sys
 from importlib import import_module
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 
 # A host can subscribe before the first launch, without importing the HTTP stack.
 _bridge_listeners = set()

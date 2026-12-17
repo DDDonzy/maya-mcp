@@ -21,8 +21,8 @@ Maya MCP（`maya-agent`）通过 Model Context Protocol 将 AI 客户端连接�
 2. 查找已安装的 Maya 版本及其 bin/mayapy.exe，列出可选版本并与我确认默认版本。
 3. 在当前客户端的 MCP 配置中添加 maya-agent，保留其他服务和设置。
    command 使用选定的 mayapy.exe，args 只包含 mcp_server.py 的绝对路径，env 设置 PYTHONUTF8=1。
-4. 在仓库的 config.json 中设置 maya_version（例如 "2024"），保留其他设置。
-5. 验证 initialize 和 tools/list 能正常响应，无需启动 Maya。
+4. 在仓库的 config.local.json（已加入 .gitignore，格式见 config.example.json）中设置 maya_version（例如 "2024"），保留其他设置。
+5. 验证 initialize（版本号 2.0.0）和 tools/list 返回 3 个工具（maya_session、maya_exec、maya_capture_viewport），无需启动 Maya。
 ```
 
 ### 方式二：手动配置
@@ -42,7 +42,7 @@ Maya MCP（`maya-agent`）通过 Model Context Protocol 将 AI 客户端连接�
 }
 ```
 
-3. 重新加载客户端的 MCP 配置，确认 `maya-agent` 已连接并列出 4 个工具。首次让 AI 启动新实例前，[选择默认 Maya 版本](./docs/zh-CN/mcp-tools.md#maya_manage)。
+3. 重新加载客户端的 MCP 配置，确认 `maya-agent` 已连接并列出 3 个工具。首次让 AI 启动新实例前，[选择默认 Maya 版本](./docs/zh-CN/mcp-tools.md#maya_session)。
 
 ---
 

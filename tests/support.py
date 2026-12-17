@@ -28,7 +28,8 @@ class OfflineCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.replace(config, "get_log_dir", return_value=self.tmp)
-        self.replace(config, "PROJECT_CONFIG_PATH", self.tmp / "config.json")
+        self.replace(config, "PROJECT_CONFIG_PATH", self.tmp / "config.local.json")
+        self.replace(config, "LEGACY_CONFIG_PATH", self.tmp / "config.json")
         self.replace(config, "MCP_CONFIG_PATH", self.tmp / "mcp.json")
         self.installs = self.replace(config, "discover_maya_installations", return_value=[])
 
@@ -69,7 +70,7 @@ class OfflineCase(unittest.TestCase):
 
     def route(self, method, path, port, payload=None, timeout=None):
         if port not in self.endpoints:
-            raise ConnectionError("offline")
+            raise ConnectionRefusedError("offline")
         bridge = self.endpoints[port]
         if method == "GET" and path == "/health":
             return bridge.handle_health()
