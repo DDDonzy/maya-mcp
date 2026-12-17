@@ -39,9 +39,10 @@ $id = $gui.session_id
 & $MAYAPY .\cli.py status --session-id $id
 & $MAYAPY .\cli.py exec_code --session-id $id "import maya.cmds as cmds; print(cmds.about(version=True))"
 & $MAYAPY .\cli.py capture_viewport --session-id $id --width 1280 --height 720
+& $MAYAPY .\cli.py capture_viewport --session-id $id --view front_right --view back_right --view back_left --view front_left --shading smooth
 ```
 
-截图仅适用于 GUI，默认输出压缩 JPEG（`--output` 以 `.png` 结尾时输出 PNG）。要执行本地 UTF-8 脚本，替换下方文件路径；每个参数使用一个 `--arg`，`--profile` 额外返回耗时和结果大小。
+截图仅适用于 GUI，默认输出压缩 JPEG（`--output` 以 `.png` 结尾时输出 PNG）。可重复传 `--view`（1–6 个预设或 `x,y,z` 方向）或使用 `--frames`（2–12 个帧号）、`--target`、`--distance`、`--shading`（`smooth`、`wireframe`、`wireframe_on_shaded`、`xray`）离屏生成多格拼图。要执行本地 UTF-8 脚本，替换下方文件路径；每个参数使用一个 `--arg`，`--profile` 额外返回耗时和结果大小。
 
 ```powershell
 & $MAYAPY .\cli.py exec_code --session-id $id --file D:/pipeline/check.py --arg=--summary --profile

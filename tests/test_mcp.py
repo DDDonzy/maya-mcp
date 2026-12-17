@@ -49,11 +49,15 @@ class Stdio(OfflineCase):
         answers = [json.loads(line) for line in lines]
         self.assertEqual([reply["id"] for reply in answers], list(range(1, 11)))
         self.assertEqual(answers[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], "2.0.0")
+        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], "2.1.0")
+        self.assertIn("resources", answers[0]["result"]["capabilities"])
         self.assertLess(len(answers[0]["result"]["instructions"].encode()), 900)
+        self.assertIn("module", answers[0]["result"]["instructions"])
         self.assertLess(len(lines[1]), 4000)
         self.assertEqual([tool["name"] for tool in answers[1]["result"]["tools"]],
                          ["maya_session", "maya_exec", "maya_capture_viewport"])
+        self.assertEqual(answers[1]["result"]["tools"][2]["_meta"]["ui"]["resourceUri"],
+                         "ui://maya-agent/viewport")
         for tool in answers[1]["result"]["tools"]:
             self.assertNotIn("port", tool["inputSchema"]["properties"])
             self.assertNotRegex(tool["description"], r"\bport\b")
@@ -67,6 +71,10 @@ class Stdio(OfflineCase):
         self.assertEqual(cap_props["width"]["minimum"], 1)
         self.assertEqual(cap_props["height"]["minimum"], 1)
         self.assertEqual(cap_props["session_id"]["minLength"], 1)
+        self.assertTrue(cap_props["return_image"]["default"])
+        self.assertIn("anyOf", cap_props["views"]["items"])
+        self.assertEqual(cap_props["frames"]["minItems"], 2)
+        self.assertEqual(cap_props["shading"]["enum"], ["smooth", "wireframe", "wireframe_on_shaded", "xray"])
         self.assertEqual(answers[2]["result"], {})
         self.assertEqual(answers[3]["result"]["content"][0]["text"], '{"sessions":[]}')
         self.assertTrue(all(reply["result"]["isError"] for reply in answers[4:7]))
@@ -82,12 +90,51 @@ class Stdio(OfflineCase):
             self.assertEqual(reply["result"]["protocolVersion"], expected)
         for name, bad in (("maya_capture_viewport", {"width": 0}),
                           ("maya_capture_viewport", {"height": -5}),
+                          ("maya_capture_viewport", {"views": []}),
+                          ("maya_capture_viewport", {"views": ["front"] * 7}),
+                          ("maya_capture_viewport", {"views": ["bogus_view"]}),
+                          ("maya_capture_viewport", {"views": [[0, 0, 0]]}),
+                          ("maya_capture_viewport", {"views": ["front"], "camera": "persp"}),
+                          ("maya_capture_viewport", {"frames": [1]}),
+                          ("maya_capture_viewport", {"frames": list(range(13))}),
+                          ("maya_capture_viewport", {"frames": [1, 2], "frame": 1}),
+                          ("maya_capture_viewport", {"frames": [1, 2], "views": ["front", "back"]}),
+                          ("maya_capture_viewport", {"target": []}),
+                          ("maya_capture_viewport", {"distance": 0}),
+                          ("maya_capture_viewport", {"shading": "rendered"}),
                           ("maya_session", {"action": "list", "session_id": ""}),
                           ("maya_session", {"action": "list", "mode": "gui"}),
                           ("maya_exec", {"code": "pass"})):
             err = self.tool(name, error=True, **bad)
             self.assertEqual((err["error_code"], err["execution_state"]), ("bad_request", "not_started"))
         self.request.assert_not_called()
+
+    def test_viewport_mcp_app_resource_is_self_contained_and_zero_extra_tools(self):
+        listed = mcp_server._handle_request({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+        resources = listed["result"]["resources"]
+        self.assertEqual(len(resources), 1)
+        self.assertEqual(resources[0]["uri"], "ui://maya-agent/viewport")
+        self.assertEqual(resources[0]["mimeType"], "text/html;profile=mcp-app")
+        self.assertFalse(resources[0]["_meta"]["ui"]["prefersBorder"])
+
+        read = mcp_server._handle_request({
+            "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+            "params": {"uri": "ui://maya-agent/viewport"},
+        })
+        content = read["result"]["contents"][0]
+        html = content["text"]
+        self.assertEqual(content["mimeType"], "text/html;profile=mcp-app")
+        self.assertIn("ui/initialize", html)
+        self.assertIn("maya_capture_viewport", html)
+        self.assertIn("com.google.antigravity/toggle-aux-pane", html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+
+        missing = mcp_server._handle_request({
+            "jsonrpc": "2.0", "id": 3, "method": "resources/read",
+            "params": {"uri": "ui://maya-agent/unknown"},
+        })
+        self.assertEqual(missing["error"]["code"], -32002)
 
     def test_all_three_tools_via_in_memory_stdio(self):
         sid = self.attach().session_id

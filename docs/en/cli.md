@@ -39,9 +39,10 @@ $id = $gui.session_id
 & $MAYAPY .\cli.py status --session-id $id
 & $MAYAPY .\cli.py exec_code --session-id $id "import maya.cmds as cmds; print(cmds.about(version=True))"
 & $MAYAPY .\cli.py capture_viewport --session-id $id --width 1280 --height 720
+& $MAYAPY .\cli.py capture_viewport --session-id $id --view front_right --view back_right --view back_left --view front_left --shading smooth
 ```
 
-Capture requires a GUI and outputs JPEG by default (or PNG when `--output` ends with `.png`). To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
+Capture requires a GUI and outputs JPEG by default (or PNG when `--output` ends with `.png`). Repeat `--view` (1–6 presets or `x,y,z` vectors) or pass `--frames` (2–12 frame numbers), `--target`, `--distance`, and `--shading` (`smooth`, `wireframe`, `wireframe_on_shaded`, `xray`) to render an offscreen VP2 contact sheet. To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
 
 ```powershell
 & $MAYAPY .\cli.py exec_code --session-id $id --file D:/pipeline/check.py --arg=--summary --profile

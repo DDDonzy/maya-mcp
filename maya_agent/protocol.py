@@ -40,6 +40,14 @@ ERR_EXECUTION = "execution_error"
 # Default per-request execution timeout, in seconds.
 DEFAULT_TIMEOUT = 30.0
 
+VIEW_PRESETS = (
+    "front", "back", "left", "right", "top", "bottom",
+    "three_quarter", "front_right", "front_left", "back_right", "back_left",
+)
+SHADING_MODES = ("smooth", "wireframe", "wireframe_on_shaded", "xray")
+MAX_VIEWS = 6
+MAX_FRAMES = 12
+
 # MCommandMessage type int -> log level string. DISPLAY (1) is deliberately
 # absent: it is aggregated into ``stdout`` instead of the leveled ``logs``.
 LEVEL_NAME: dict[int, str] = {
@@ -112,8 +120,26 @@ def parse_exec_request(body) -> tuple[str, str, list[str], float, bool]:
     return code, filename, argv, timeout, raw_undo
 
 
-def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float | None, float]:
-    """Validate a POST /capture_viewport body."""
+def _parse_view(item):
+    if isinstance(item, str):
+        name = item.strip().lower()
+        if name not in VIEW_PRESETS:
+            raise BadRequest("unsupported view preset %r" % item)
+        return name
+    if isinstance(item, list) and len(item) == 3:
+        vec = []
+        for coord in item:
+            if type(coord) not in (int, float) or not math.isfinite(coord):
+                raise BadRequest("view vector must contain 3 finite numbers")
+            vec.append(float(coord))
+        if vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2] <= 1e-12:
+            raise BadRequest("view vector must be non-zero")
+        return vec
+    raise BadRequest("each view must be a preset name or a 3-number [x, y, z] vector")
+
+
+def parse_capture_request(body) -> dict:
+    """Validate a POST /capture_viewport body and return normalized options."""
     if not isinstance(body, dict):
         raise BadRequest("request body must be a JSON object")
 
@@ -121,7 +147,8 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
     if output_path is not None:
         if not isinstance(output_path, str) or not output_path.strip():
             raise BadRequest("'output_path' must be a non-empty string or null")
-        ext = os.path.splitext(output_path.strip())[1].lower()
+        output_path = output_path.strip()
+        ext = os.path.splitext(output_path)[1].lower()
         if ext not in (".jpg", ".jpeg", ".png"):
             raise BadRequest("'output_path' must end with .jpg, .jpeg, or .png")
 
@@ -131,8 +158,10 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
         raise BadRequest("'width' and 'height' must be positive integers")
 
     camera = body.get("camera")
-    if camera is not None and (not isinstance(camera, str) or not camera.strip()):
-        raise BadRequest("'camera' must be a non-empty string or null")
+    if camera is not None:
+        if not isinstance(camera, str) or not camera.strip():
+            raise BadRequest("'camera' must be a non-empty string or null")
+        camera = camera.strip()
 
     raw_frame = body.get("frame")
     if raw_frame is None:
@@ -142,5 +171,67 @@ def parse_capture_request(body) -> tuple[str | None, int, int, str | None, float
     else:
         frame = float(raw_frame)
 
+    raw_views = body.get("views")
+    views = None
+    if raw_views is not None:
+        if not isinstance(raw_views, list) or not 1 <= len(raw_views) <= MAX_VIEWS:
+            raise BadRequest("'views' must be a list of 1 to %d items" % MAX_VIEWS)
+        views = [_parse_view(item) for item in raw_views]
+
+    raw_frames = body.get("frames")
+    frames = None
+    if raw_frames is not None:
+        if not isinstance(raw_frames, list) or not 2 <= len(raw_frames) <= MAX_FRAMES:
+            raise BadRequest("'frames' must be a list of 2 to %d frame numbers" % MAX_FRAMES)
+        frames = []
+        for item in raw_frames:
+            if type(item) not in (int, float) or not math.isfinite(item):
+                raise BadRequest("'frames' items must be finite numbers")
+            frames.append(float(item))
+
+    raw_target = body.get("target")
+    target = None
+    if raw_target is not None:
+        if not isinstance(raw_target, list) or not raw_target:
+            raise BadRequest("'target' must be a non-empty list of node names")
+        target = []
+        for item in raw_target:
+            if not isinstance(item, str) or not item.strip():
+                raise BadRequest("'target' items must be non-empty strings")
+            target.append(item.strip())
+
+    raw_distance = body.get("distance")
+    distance = None
+    if raw_distance is not None:
+        if type(raw_distance) not in (int, float) or not math.isfinite(raw_distance) or raw_distance <= 0:
+            raise BadRequest("'distance' must be a positive finite number")
+        distance = float(raw_distance)
+
+    raw_shading = body.get("shading")
+    shading = None
+    if raw_shading is not None:
+        if not isinstance(raw_shading, str) or raw_shading.strip().lower() not in SHADING_MODES:
+            raise BadRequest("'shading' must be one of: %s" % ", ".join(SHADING_MODES))
+        shading = raw_shading.strip().lower()
+
+    if frame is not None and frames is not None:
+        raise BadRequest("specify either 'frame' or 'frames', not both")
+    if camera is not None and views is not None:
+        raise BadRequest("specify either 'camera' or 'views', not both")
+    if frames is not None and views is not None and len(views) > 1:
+        raise BadRequest("'frames' can be combined with at most one view")
+
     timeout = parse_timeout(body.get("timeout", DEFAULT_TIMEOUT))
-    return output_path, width, height, camera, frame, timeout
+    return {
+        "output_path": output_path,
+        "width": width,
+        "height": height,
+        "camera": camera,
+        "frame": frame,
+        "views": views,
+        "frames": frames,
+        "target": target,
+        "distance": distance,
+        "shading": shading,
+        "timeout": timeout,
+    }

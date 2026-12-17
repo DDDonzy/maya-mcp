@@ -59,18 +59,18 @@ run_path(r"D:\tools\maya-mcp\plug-ins\ui_installer.py")["install"](manual=True)
 
 如果自定义布局使插件找不到 Script Editor 按钮，插件会提示并跳过布局修改。仍可用首次接入脚本单独启动 Bridge。
 
-## 从 1.x 升级到 2.0.0
+## 从 1.x 升级到 2.x
 
-重启 MCP 客户端并重新接入新版 Bridge。删除旧启动命令和脚本中的端口参数。服务版本号现为 `2.0.0`，本机默认配置改为保存在已加入 `.gitignore` 的 `config.local.json`（仍兼容读取旧版 `config.json` 并在下次保存时迁移，同时忽略并清理遗留的 `port` 键）。
+重启 MCP 客户端并重新接入新版 Bridge。删除旧启动命令和脚本中的端口参数。服务版本号现为 `2.1.0`，本机默认配置改为保存在已加入 `.gitignore` 的 `config.local.json`（仍兼容读取旧版 `config.json` 并在下次保存时迁移，同时忽略并清理遗留的 `port` 键）。
 
-| 1.x 接口 | 2.0.0 接口 | 关键变化 |
+| 1.x 接口 | 2.x 接口 | 关键变化 |
 | --- | --- | --- |
 | `maya_config` | `maya_session(action="config", ...)` | 不传 `version` 只读、传 `version` 写入；分离报告 `config_saved` 与 `sync_error` |
-| `maya_status` | `maya_session(action="list", ...)` | 列举在线会话；部分超时时返回 `incomplete` / `unreachable` |
+| `maya_status` | `maya_session(action="list", ...)` | 列举在线会话并附带缓存场景环境头（`file`、`modified`、`up_axis`、`linear_unit`、`fps`）；部分超时返回 `incomplete` / `unreachable` |
 | `maya_start` | `maya_session(action="start", mode=...)` | 必须显式传 `mode`；`version` 与自定义路径互斥；默认新建，`reuse=True` 按需复用 |
 | `maya_shutdown` | `maya_session(action="shutdown", session_id=...)` | 必须传 `session_id`；GUI 保持打开；有未保存修改的 Headless 拒绝退出 |
 | `maya_exec_code` / `maya_exec_file` | `maya_exec(session_id=..., ...)` | 合并为同一入口；`session_id` 必填；兼顾场景查询与编辑；GUI 强制自动包裹单个撤销块 |
-| `maya_capture_viewport` | `maya_capture_viewport(...)` | 按 `session_id` 选 GUI；纯 OpenMaya `M3dView`/`MImage` API 截屏；默认压缩 JPEG，支持 `.png` |
+| `maya_capture_viewport` | `maya_capture_viewport(...)` | 按 `session_id` 选 GUI；默认内联出图；支持 `M3dView` 主视口快照与离屏 VP2 多视角/多帧拼图、自动框选和着色切换 |
 
 ## 测量接入耗时
 

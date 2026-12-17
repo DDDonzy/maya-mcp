@@ -22,7 +22,7 @@ Please install and configure Maya MCP: https://github.com/DDDonzy/maya-mcp.git
 3. Add maya-agent to this client's MCP configuration, preserving other servers and settings.
    Set command to the selected mayapy.exe, args to a list containing only the absolute path to mcp_server.py, and PYTHONUTF8=1 in env.
 4. Set maya_version (for example, "2024") in the repository's config.local.json (git-ignored; see config.example.json), preserving other settings.
-5. Verify that initialize (version 2.0.0) and tools/list return the three tools (maya_session, maya_exec, maya_capture_viewport) without launching Maya.
+5. Verify that initialize (version 2.1.0) and tools/list return the three tools (maya_session, maya_exec, maya_capture_viewport) without launching Maya.
 ```
 
 ### Option 2: Configure the client manually

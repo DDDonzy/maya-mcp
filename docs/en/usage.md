@@ -59,18 +59,18 @@ run_path(r"D:\tools\maya-mcp\plug-ins\ui_installer.py")["install"](manual=True)
 
 If a custom layout hides the Script Editor button from the plug-in, the plug-in warns you and leaves the layout alone. You can still start the Bridge with the first-time setup script.
 
-## Upgrade from 1.x to 2.0.0
+## Upgrade from 1.x to 2.x
 
-Restart the MCP client and reconnect using the updated Bridge. Remove port arguments from scripts and launch commands. `serverInfo.version` is now `2.0.0`, and local defaults are stored in git-ignored `config.local.json` (existing `config.json` files are still read on fallback and migrated on the next save, dropping any legacy `port` key).
+Restart the MCP client and reconnect using the updated Bridge. Remove port arguments from scripts and launch commands. `serverInfo.version` is now `2.1.0`, and local defaults are stored in git-ignored `config.local.json` (existing `config.json` files are still read on fallback and migrated on the next save, dropping any legacy `port` key).
 
-| 1.x tool | 2.0.0 tool | Key changes |
+| 1.x tool | 2.x tool | Key changes |
 | --- | --- | --- |
 | `maya_config` | `maya_session(action="config", ...)` | Read without `version`, write with `version`; reports `config_saved` and `sync_error` separately |
-| `maya_status` | `maya_session(action="list", ...)` | Lists live sessions and reports `incomplete` / `unreachable` when discovery partially times out |
+| `maya_status` | `maya_session(action="list", ...)` | Lists live sessions with cached `scene` environment (`file`, `modified`, `up_axis`, `linear_unit`, `fps`) and reports `incomplete` / `unreachable` |
 | `maya_start` | `maya_session(action="start", mode=...)` | Explicit `mode`; `version` and executable path are mutually exclusive; `reuse=True` opt-in |
 | `maya_shutdown` | `maya_session(action="shutdown", session_id=...)` | Requires `session_id`; GUI stays open; dirty headless refuses |
 | `maya_exec_code` / `maya_exec_file` | `maya_exec(session_id=..., ...)` | Merged into one tool; `session_id` required; used for both scene inspection and edits; GUI auto-wraps in one undo chunk |
-| `maya_capture_viewport` | `maya_capture_viewport(...)` | Selects GUI by `session_id`; pure OpenMaya `M3dView`/`MImage` API; JPEG default (quality 85), PNG via `.png` |
+| `maya_capture_viewport` | `maya_capture_viewport(...)` | Selects GUI by `session_id`; inline image enabled by default; `M3dView` snapshot or offscreen VP2 multi-view / multi-frame contact sheets with auto-framing and shading |
 
 ## Measure connection time
 

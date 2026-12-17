@@ -20,27 +20,32 @@ _RAW_OUT = getattr(sys.stdout, "buffer", sys.stdout)
 if __name__ == "__main__":
     sys.stdout = sys.stderr  # only _write_message may write to protocol stdout
 
-from maya_agent import __version__, client, config, launcher, protocol  # noqa: E402
+from maya_agent import __version__, client, config, launcher, protocol, viewport_app  # noqa: E402
 
 _SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
 
 
 def _build_instructions():
     return (
-        "Find live Maya Bridges with maya_session(action='list'), or ask the user to right-click the plug button "
-        "when multiple windows are open. session_id identifies a Bridge, not a scene; before editing, verify the "
-        "target scene/nodes in the same maya_exec call. Batch checks and work in Maya Python, print concise "
-        "counts/samples, and prefer .ma when saving new files. After a timeout or cancellation, verify scene state "
-        "before retrying writes. Before first launch check maya_session(action='config'); if uninitialized, ask "
-        "which default version to use. To attach an already-open Maya, have the user run in Script Editor (Python):\n"
+        "Find live Bridges and scene environment (file, modified, up_axis, linear_unit, fps) via "
+        "maya_session(action='list'), or ask the user to right-click the plug button if multiple windows "
+        "are open. session_id identifies a Bridge, not a scene; verify target scene/nodes in the same "
+        "maya_exec call before editing. Batch small checks/edits, and split large builds by module; "
+        "print concise summaries and prefer .ma for new files. Use "
+        "maya_capture_viewport(views=.../frames=...) for multi-angle or animation checks. After a timeout "
+        "or cancellation, verify state before retrying writes. Check maya_session(action='config') before "
+        "first launch. To attach an open Maya, run in Script Editor (Python):\n"
         f"import sys; sys.path.insert(0, {_PACKAGE_ROOT!r}); from maya_agent import agent_server; agent_server()"
     )
 
 
-def _tool(name, description, properties, **schema):
-    return {"name": name, "description": description, "inputSchema": dict(
+def _tool(name, description, properties, *, meta=None, **schema):
+    tool = {"name": name, "description": description, "inputSchema": dict(
         type="object", properties=properties, additionalProperties=False, **schema
     )}
+    if meta is not None:
+        tool["_meta"] = meta
+    return tool
 
 
 _STRING = {"type": "string"}
@@ -51,7 +56,7 @@ _TARGET = {"session_id": _NONEMPTY, "timeout": _TIMEOUT}
 
 TOOLS = [
     _tool("maya_session",
-          "Manage Maya sessions. list: find running Bridges (optional session_id). "
+          "Manage Maya sessions. list: find running Bridges and scene environment (optional session_id). "
           "config: inspect installed Maya versions or set default ('auto' or year). "
           "start: launch Maya (mode required, returns session_id; pass version OR maya_path/mayapy_path, not both). "
           "shutdown: stop a Bridge by session_id (GUI stays open; headless exits if saved).", {
@@ -70,16 +75,28 @@ TOOLS = [
               "args": {"type": "array", "items": _STRING}, "profile": _BOOL,
           }, required=["session_id"]),
     _tool("maya_capture_viewport",
-          "Capture one GUI viewport image (JPEG default; PNG via .png output_path). "
-          "Returns metadata; set return_image=true to view inline.", {
+          "Capture GUI viewport or offscreen VP2 contact sheet (JPEG default; PNG via .png output_path). "
+          "Returns metadata and inline image (default return_image=true). "
+          "Use views (1-6 presets or [x,y,z]) or frames (2-12) for grids; width/height bound total output.", {
               **_TARGET,
               "output_path": {"type": "string", "minLength": 1,
-                              "description": "Optional .jpg/.jpeg or .png path (overwritten on success; other extensions rejected). Defaults to a unique temp .jpg."},
+                              "description": "Optional .jpg/.jpeg or .png path (overwritten on success). Defaults to temp .jpg."},
               "camera": _NONEMPTY, "frame": {"type": "number"},
+              "views": {"type": "array", "minItems": 1, "maxItems": protocol.MAX_VIEWS,
+                        "items": {"anyOf": [_NONEMPTY, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+                        "description": "1-6 presets (front/back/left/right/top/bottom/three_quarter/front_right/front_left/back_right/back_left) or [x,y,z] vectors."},
+              "frames": {"type": "array", "minItems": 2, "maxItems": protocol.MAX_FRAMES,
+                         "items": {"type": "number"},
+                         "description": "2-12 frame numbers for an animation strip."},
+              "target": {"type": "array", "minItems": 1, "items": _NONEMPTY,
+                         "description": "Optional node/group names to frame (default all visible geometry)."},
+              "distance": {"type": "number", "exclusiveMinimum": 0,
+                           "description": "Camera distance in scene linear units (default auto-fit)."},
+              "shading": {"type": "string", "enum": list(protocol.SHADING_MODES)},
               "width": {"type": "integer", "minimum": 1, "default": 1280},
               "height": {"type": "integer", "minimum": 1, "default": 720},
-              "return_image": _BOOL,
-          }),
+              "return_image": {"type": "boolean", "default": True},
+          }, meta={"ui": {"resourceUri": viewport_app.VIEWPORT_APP_URI}}),
 ]
 
 
@@ -137,7 +154,7 @@ def _exec(file_path=None, **params):
     return {"ok": True, **data}
 
 
-def _capture(return_image=False, **params):
+def _capture(return_image=True, **params):
     info = client.capture_viewport(**params)
     path = Path(info["path"])
     result = _text_result(info)
@@ -171,7 +188,9 @@ def _validate(schema, arguments):
                 or (isinstance(value, str) and not value.strip())
                 or (field["type"] in ("integer", "number") and not math.isfinite(value))
                 or ("minimum" in field and value < field["minimum"])
-                or ("exclusiveMinimum" in field and value <= field["exclusiveMinimum"])):
+                or ("exclusiveMinimum" in field and value <= field["exclusiveMinimum"])
+                or ("minItems" in field and len(value) < field["minItems"])
+                or ("maxItems" in field and len(value) > field["maxItems"])):
             raise protocol.BadRequest("invalid " + key)
 
 
@@ -225,7 +244,10 @@ def _handle_request(req):
         req_ver = params.get("protocolVersion") if isinstance(params, dict) else None
         return _success(req_id, {
             "protocolVersion": req_ver if req_ver in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0],
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"subscribe": False, "listChanged": False},
+            },
             "serverInfo": {"name": "maya-agent", "version": __version__},
             "instructions": _build_instructions(),
         })
@@ -233,8 +255,26 @@ def _handle_request(req):
         return _success(req_id, {})
     if method == "tools/list":
         return _success(req_id, {"tools": TOOLS})
-    if method in ("resources/list", "prompts/list"):
-        return _success(req_id, {method.split("/")[0]: []})
+    if method == "resources/list":
+        return _success(req_id, {"resources": [{
+            "uri": viewport_app.VIEWPORT_APP_URI,
+            "name": "Maya Viewport",
+            "description": "Interactive Maya viewport capture preview.",
+            "mimeType": viewport_app.VIEWPORT_APP_MIME,
+            "_meta": viewport_app.VIEWPORT_APP_META,
+        }]})
+    if method == "resources/read":
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if uri != viewport_app.VIEWPORT_APP_URI:
+            return _error(req_id, -32002, "Resource not found: %s" % uri)
+        return _success(req_id, {"contents": [{
+            "uri": viewport_app.VIEWPORT_APP_URI,
+            "mimeType": viewport_app.VIEWPORT_APP_MIME,
+            "text": viewport_app.VIEWPORT_APP_HTML,
+            "_meta": viewport_app.VIEWPORT_APP_META,
+        }]})
+    if method == "prompts/list":
+        return _success(req_id, {"prompts": []})
     if method == "tools/call":
         if not isinstance(params, dict):
             return _error(req_id, -32602, "Invalid params: expected object")

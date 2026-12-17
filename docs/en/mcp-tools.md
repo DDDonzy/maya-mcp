@@ -8,7 +8,7 @@ The examples use Python-style notation for MCP tool arguments. They are **not** 
 | --- | --- | --- |
 | List live sessions, choose a version, start or shut down | [maya_session](#maya_session) | 120 seconds to start, 30 otherwise |
 | Inspect scene or run Python | [maya_exec](#maya_exec) | 30 seconds |
-| Capture one GUI viewport image | [maya_capture_viewport](#maya_capture_viewport) | 30 seconds |
+| Capture GUI viewport or multi-view/multi-frame contact sheet | [maya_capture_viewport](#maya_capture_viewport) | 30 seconds |
 
 ## maya_session
 
@@ -19,7 +19,7 @@ maya_session(action="list")
 maya_session(action="list", session_id="<ID>")
 ```
 
-Lists live Bridges without touching Maya's scene. Each summary contains `session_id`, `mode`, `version`, `busy`, and `pid`. An empty result is `{"sessions":[]}`. If any registered Bridge did not respond within the discovery budget, the result also includes `incomplete: true`, `unreachable_count`, and `unreachable`. Pass `session_id` to inspect one Bridge directly.
+Lists live Bridges without blocking Maya's main thread. Each summary contains `session_id`, `mode`, `version`, `busy`, `pid`, and a cached lightweight `scene` snapshot (`file`, `modified`, `up_axis`, `linear_unit`, `fps`) refreshed on Bridge start, after each `maya_exec`, and on Maya scene/unit/axis events. An empty result is `{"sessions":[]}`. If any registered Bridge did not respond within the discovery budget, the result also includes `incomplete: true`, `unreachable_count`, and `unreachable`. Pass `session_id` to inspect one Bridge directly.
 
 **`maya_exec` and `shutdown` always require `session_id`.** Without an ID, `maya_capture_viewport` requires exactly one eligible live GUI session and zero unreachable GUI candidates; multiple candidates or incomplete discovery produce `ambiguous_session`.
 
@@ -74,13 +74,33 @@ Keep intermediate data inside Maya. Use `print()` for conclusions, counts, and a
 ## maya_capture_viewport
 
 ```python
-maya_capture_viewport(session_id="<GUI ID>", camera="persp", frame=12, return_image=True)
-maya_capture_viewport(session_id="<GUI ID>", output_path="D:/captures/pose.png")
+maya_capture_viewport(session_id="<GUI ID>", camera="persp", frame=12)
+maya_capture_viewport(
+    session_id="<GUI ID>",
+    views=["front_right", "back_right", "back_left", "front_left"],
+    shading="smooth",
+)
+maya_capture_viewport(
+    session_id="<GUI ID>",
+    views=["front_right", "top"],
+    target=["Hero_GRP"],
+    shading="wireframe_on_shaded",
+)
+maya_capture_viewport(session_id="<GUI ID>", frames=[1, 12, 24, 36], camera="shotCam")
+maya_capture_viewport(session_id="<GUI ID>", output_path="D:/captures/pose.png", return_image=False)
 ```
 
-GUI only. Each call captures the target model panel via OpenMaya (`M3dView.getM3dViewFromModelPanel` + `readColorBuffer` + `MImage`, never `cmds.playblast`), producing one compressed **JPEG** (default, quality 85) or lossless **PNG** (when `output_path` ends with `.png`). Other extensions are rejected before touching Maya. Defaults are the active viewport, current frame, max bounds of 1280 by 720 (downscaled preserving aspect ratio when larger; smaller viewports are not upscaled), and a unique `.jpg` file in the system temporary directory. Results return `path`, `format`, `width`, `height`, `frame`, `camera`, `capture_method`, and `session_id`. Only `return_image=True` includes the image inline (`image/jpeg` or `image/png`).
+GUI only. Produces compressed **JPEG** (default, quality 85, unique temp `.jpg`) or lossless **PNG** (when `output_path` ends with `.png`); other extensions are rejected before touching Maya. Returns metadata **and** an inline MCP image by default (`return_image=True`; pass `return_image=False` to save to disk without embedding image bytes). In MCP Apps-capable clients, the `ui://maya-agent/viewport` resource renders the image inline with a floating **Refresh** button (re-calling `maya_capture_viewport` without extra tools or model tokens) and click-to-zoom inspection; other MCP clients ignore `_meta` and receive standard text + image blocks.
 
-Capture verifies the target panel, frame, and camera before reading the color buffer, validates the actual image bytes and dimensions in a private temporary directory, and restores focus, camera, and timeline frame before replacing the destination. A failed capture never overwrites or reuses older files.
+- **Active viewport snapshot** (none of `views`, `frames`, `target`, `distance`, `shading` passed): captures the active model panel via OpenMaya (`M3dView.getM3dViewFromModelPanel` + `readColorBuffer` + `MImage`, never `cmds.playblast`), matching what is on screen and downscaling proportionally only when larger than `width` × `height` (default `1280 × 720`).
+- **Managed framing & contact sheets** (any of `views`, `frames`, `target`, `distance`, `shading` passed): renders offscreen at a fixed aspect ratio via Viewport 2.0 (`ogsRender`, without flashing the user's panel or being locked to a narrow pane), automatically falling back to `M3dView` center-cropping if offscreen VP2 is unavailable. All temporary camera, shading, and timeline changes run with undo recording suspended and are restored alongside the scene `modified` flag before publishing.
+  - `views`: 1–6 presets (`front`, `back`, `left`, `right`, `top`, `bottom`, `three_quarter`, `front_right`, `front_left`, `back_right`, `back_left`, adapted to the scene's `up_axis`) or Maya world `[x, y, z]` eye directions. Mutually exclusive with `camera`.
+  - `frames`: 2–12 frame numbers for an animation contact strip (mutually exclusive with `frame` and with more than 1 `views` entry).
+  - `target`: optional node/group names to frame (default: all visible scene geometry). `distance`: optional positive camera distance in scene linear units (default: auto-fit).
+  - `shading`: `"smooth"`, `"wireframe"`, `"wireframe_on_shaded"`, or `"xray"`.
+  - `width` / `height` always bound the **total** output canvas; multi-tile grids are composited via Maya's bundled Qt with subtle corner labels (`grid`, `tiles`) and return target framing bounds (`framed_count`, `bbox`, `size`, `center`).
+
+Capture validates the rendered bytes and dimensions in a private temporary directory and restores all Maya state before atomically replacing the destination. A failed capture never overwrites or reuses older files.
 
 Logs and captures can contain scene information. Remove them from `maya-agent/` in the system temporary directory when you no longer need them.
 

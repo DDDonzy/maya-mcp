@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import queue
 import socket
@@ -91,6 +92,76 @@ def _targeted(handler):
     return checked
 
 
+_SCENE_EVENTS = (
+    "NewSceneOpened",
+    "SceneOpened",
+    "SceneSaved",
+    "SetModified",
+    "linearUnitChanged",
+    "timeUnitChanged",
+    "axisAtOriginChanged",
+)
+
+_TIME_UNIT_FPS = {
+    "game": 15.0, "film": 24.0, "pal": 25.0, "ntsc": 30.0,
+    "show": 48.0, "palf": 50.0, "ntscf": 60.0,
+    "23.976fps": 23.976, "29.97fps": 29.97, "29.97df": 29.97,
+    "47.952fps": 47.952, "59.94fps": 59.94, "59.94df": 59.94,
+}
+
+
+def _read_fps(cmds) -> float | None:
+    try:
+        import maya.api.OpenMaya as om2
+
+        unit = om2.MTime.uiUnit()
+        val = om2.MTime(1.0, om2.MTime.kSeconds).asUnits(unit)
+        if type(val) in (int, float) and math.isfinite(val) and val > 0:
+            return round(float(val), 4)
+    except Exception:
+        pass
+    try:
+        unit_name = cmds.currentUnit(query=True, time=True)
+        if isinstance(unit_name, str):
+            key = unit_name.strip().lower()
+            if key in _TIME_UNIT_FPS:
+                return _TIME_UNIT_FPS[key]
+            if key.endswith("fps"):
+                val = float(key[:-3])
+                if math.isfinite(val) and val > 0:
+                    return round(val, 4)
+    except Exception:
+        pass
+    return None
+
+
+def _read_scene_snapshot() -> dict | None:
+    """Read minimal scalar scene environment on Maya's main thread."""
+    try:
+        import maya.cmds as cmds
+
+        raw_file = cmds.file(query=True, sceneName=True)
+        modified = cmds.file(query=True, modified=True)
+        up_axis = cmds.upAxis(query=True, axis=True)
+        linear_unit = cmds.currentUnit(query=True, linear=True)
+        fps = _read_fps(cmds)
+    except Exception:
+        return None
+    if (not isinstance(modified, bool)
+            or not isinstance(up_axis, str) or not up_axis
+            or not isinstance(linear_unit, str) or not linear_unit
+            or fps is None):
+        return None
+    scene_file = raw_file if isinstance(raw_file, str) and raw_file else None
+    return {
+        "file": scene_file,
+        "modified": modified,
+        "up_axis": up_axis,
+        "linear_unit": linear_unit,
+        "fps": fps,
+    }
+
+
 class MayaAgentServer:
     def __init__(self, *, dispatch=None):
         self.port = None
@@ -101,6 +172,8 @@ class MayaAgentServer:
         self._closing = False
         self._failed = False
         self._dispatch = dispatch
+        self._scene_snapshot = None
+        self._scene_callbacks = []
         if dispatch is not None:  # synchronous adapter for tests outside Maya
             if len(inspect.signature(dispatch).parameters) < 5:
                 self._dispatch = lambda code, fn, argv, to, undo: dispatch(code, fn, argv, to)
@@ -139,6 +212,59 @@ class MayaAgentServer:
         except Exception:
             traceback.print_exc()
 
+    def _refresh_scene_snapshot(self):
+        if self._dispatch is not None:
+            return
+        snap = _read_scene_snapshot()
+        if snap is not None:
+            self._scene_snapshot = snap
+
+    def _install_scene_watchers(self):
+        if self._dispatch is not None:
+            return
+        self._refresh_scene_snapshot()
+        if self._headless or self._scene_callbacks:
+            return
+        try:
+            import maya.api.OpenMaya as om2
+        except Exception:
+            return
+        callbacks = []
+        on_event = lambda *_args: self._refresh_scene_snapshot()  # noqa: E731
+        for event in _SCENE_EVENTS:
+            try:
+                cid = om2.MEventMessage.addEventCallback(event, on_event)
+                if type(cid) is int:
+                    callbacks.append(cid)
+            except Exception:
+                pass
+        self._scene_callbacks = callbacks
+
+    def _remove_scene_watchers(self):
+        callbacks = self._scene_callbacks
+        if not callbacks:
+            return
+        self._scene_callbacks = []
+
+        def cleanup():
+            try:
+                import maya.api.OpenMaya as om2
+            except Exception:
+                return
+            for cid in callbacks:
+                try:
+                    om2.MMessage.removeCallback(cid)
+                except Exception:
+                    pass
+
+        if threading.current_thread() is threading.main_thread():
+            cleanup()
+        else:
+            try:
+                self._schedule(cleanup)
+            except Exception:
+                pass
+
     def start(self, *, launch_id=None) -> bool:
         if self._httpd is not None:
             raise RuntimeError("Bridge already running")
@@ -151,10 +277,19 @@ class MayaAgentServer:
         self._httpd = httpd
         httpd.agent = self
         self._unregister = None
+        if self._dispatch is None:
+            if threading.current_thread() is threading.main_thread():
+                self._install_scene_watchers()
+            else:
+                try:
+                    self._schedule(self._install_scene_watchers)
+                except Exception:
+                    pass
         try:
             self._unregister = registry.register(self._identity(), launch_id)
             threading.Thread(target=self._serve, args=(httpd,), daemon=True).start()
         except Exception:
+            self._remove_scene_watchers()
             if self._unregister:
                 self._unregister()
             httpd.server_close()
@@ -179,6 +314,7 @@ class MayaAgentServer:
             raise
 
     def _close_listener(self):
+        self._remove_scene_watchers()
         self._httpd.server_close()
         self._unregister()
         self._httpd = None
@@ -301,7 +437,10 @@ class MayaAgentServer:
                 result = self._dispatch(code, filename, argv, timeout, undo)
                 result.setdefault("ok", not result.get("error"))
                 return result
-            return self._execute_captured(code, filename, argv, undo_chunk=undo, is_gui=not self._headless)
+            try:
+                return self._execute_captured(code, filename, argv, undo_chunk=undo, is_gui=not self._headless)
+            finally:
+                self._refresh_scene_snapshot()
 
         result = self._run_callable_on_main(self._schedule, execute, timeout, profile=profile)
         if profile is not None:
@@ -316,20 +455,27 @@ class MayaAgentServer:
 
     @_targeted
     def handle_capture_viewport(self, body):
-        path, width, height, camera, frame, timeout = protocol.parse_capture_request(body)
+        opts = protocol.parse_capture_request(body)
+        timeout = opts.pop("timeout")
         if self._headless:
             return _error(409, protocol.ERR_MODE, "capture requires GUI Maya")
 
         def capture():
-            return viewport.capture_active_viewport(
-                output_path=path, width=width, height=height, camera=camera, frame=frame
-            )
+            if not any(opts[k] is not None for k in ("views", "frames", "target", "distance", "shading")):
+                return viewport.capture_active_viewport(
+                    output_path=opts["output_path"], width=opts["width"], height=opts["height"],
+                    camera=opts["camera"], frame=opts["frame"],
+                )
+            return viewport.capture_active_viewport(**opts)
 
         return 200, dict(ok=True, **self._run_callable_on_main(self._schedule, capture, timeout))
 
     def handle_health(self):
-        return 200, dict(self._identity(), ok=not self._closing, server_version=__version__,
-                         busy=self._exec_lock.locked())
+        payload = dict(self._identity(), ok=not self._closing, server_version=__version__,
+                       busy=self._exec_lock.locked())
+        if self._scene_snapshot is not None:
+            payload["scene"] = dict(self._scene_snapshot)
+        return 200, payload
 
     @_targeted
     def handle_shutdown(self, body):

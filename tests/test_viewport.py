@@ -91,7 +91,7 @@ class Viewport(OfflineCase):
         self.tool("maya_capture_viewport", error=True, output_path=str(self.target))
         self.assert_restored()
 
-    def test_m3dview_png_staging_resize_and_opt_in_image(self):
+    def test_m3dview_png_staging_resize_and_default_inline_image(self):
         paths = []
 
         def write(path, fmt):
@@ -102,20 +102,22 @@ class Viewport(OfflineCase):
             p.write_bytes(png(2, 3))
 
         self.write_image.side_effect = write
-        for embed in (False, True):
-            result = mcp_server._call_tool("maya_capture_viewport", dict(self.params, return_image=embed))
+        for embed in (None, False, True):
+            args = dict(self.params) if embed is None else dict(self.params, return_image=embed)
+            want_inline = True if embed is None else embed
+            result = mcp_server._call_tool("maya_capture_viewport", args)
             content = result["content"]
-            self.assertEqual(len(content), 2 if embed else 1)
+            self.assertEqual(len(content), 2 if want_inline else 1)
             self.assertEqual(json.loads(content[0]["text"]),
                              dict(path=str(self.target), format="png", width=2, height=3, frame=100.0,
                                   camera="shot", capture_method="m3dview",
                                   session_id=self.bridge.session_id))
-            if embed:
+            if want_inline:
                 self.assertEqual(content[1]["mimeType"], "image/png")
                 self.assertEqual(base64.b64decode(content[1]["data"]), png(2, 3))
             self.assertEqual(self.target.read_bytes(), png(2, 3))
             self.assert_restored()
-        self.assertNotEqual(*paths)
+        self.assertEqual(len(set(paths)), 3)
         self.cmds.playblast.assert_not_called()
         self.maya.OpenMayaUI.M3dView.getM3dViewFromModelPanel.assert_called()
         self.mimage.resize.assert_called_with(1280, 720, True)
@@ -202,4 +204,166 @@ class Viewport(OfflineCase):
         with self.assertRaisesRegex(RuntimeError, "GUI"):
             viewport.capture_active_viewport(str(self.target))
         self.write_image.assert_not_called()
+        self.assert_restored()
+
+    def test_grid_layout_and_camera_math_cover_y_up_z_up_and_poles(self):
+        for count in (1, 2, 3, 4, 5, 6, 9, 12):
+            cols, rows, tw, th, gap = viewport._grid_layout(count, 1280, 720)
+            self.assertGreaterEqual(cols * rows, count)
+            self.assertLessEqual(cols * tw + (cols - 1) * gap, 1280)
+            self.assertLessEqual(rows * th + (rows - 1) * gap, 720)
+            if count > 1:
+                self.assertLessEqual(tw / th, 1.35)
+                self.assertGreaterEqual(tw / th, 0.74)
+
+        for up_axis in ("y", "z"):
+            for preset in ("front", "back", "left", "right", "top", "bottom", "three_quarter"):
+                direction = viewport._view_direction(preset, up_axis)
+                right, up, d = viewport._camera_basis(direction, up_axis)
+                self.assertAlmostEqual(viewport._dot(right, up), 0.0, places=5)
+                self.assertAlmostEqual(viewport._dot(right, d), 0.0, places=5)
+                self.assertAlmostEqual(viewport._dot(up, d), 0.0, places=5)
+                dist = viewport._fit_distance([-1.0, 0.0, -1.0, 1.0, 4.0, 1.0], (0.0, 2.0, 0.0),
+                                              right, up, d, 4.0 / 3.0)
+                self.assertGreater(dist, 2.0)
+
+    def test_managed_ogs_multiview_contact_sheet_and_undo_modified_preservation(self):
+        _, QtGui = viewport._qt_modules()
+        undo_state = [True]
+        modified_state = [False]
+        attrs = {
+            "defaultRenderGlobals.currentRenderer": ("mayaSoftware", "string"),
+            "defaultRenderGlobals.imageFormat": (8, "long"),
+            "hardwareRenderingGlobals.lightingMode": (1, "enum"),
+            "hardwareRenderingGlobals.renderMode": (4, "enum"),
+            "hardwareRenderingGlobals.xrayMode": (False, "bool"),
+            "hardwareRenderingGlobals.xrayJointDisplay": (False, "bool"),
+            "hardwareRenderingGlobals.ssaoEnable": (False, "bool"),
+            "hardwareRenderingGlobals.multiSampleEnable": (False, "bool"),
+        }
+        created_cams = []
+        deleted = []
+        ogs_calls = []
+
+        self.cmds.upAxis.return_value = "y"
+        self.cmds.file.side_effect = lambda **kw: (
+            modified_state[0] if kw.get("query") else modified_state.__setitem__(0, bool(kw["modified"]))
+        )
+        self.cmds.undoInfo.side_effect = lambda **kw: (
+            undo_state[0] if kw.get("query") else undo_state.__setitem__(0, bool(kw["stateWithoutFlush"]))
+        )
+        self.cmds.ls.side_effect = lambda *a, **kw: (
+            ["|Hero_GRP"] if a == ("Hero_GRP",)
+            else [] if kw.get("type") == "light"
+            else ["|Hero_GRP|bodyShape"]
+        )
+        self.cmds.nodeType.return_value = "mesh"
+        self.cmds.listRelatives.return_value = ["|Hero_GRP|body"]
+        self.cmds.exactWorldBoundingBox.return_value = [-2.0, 0.0, -1.5, 2.0, 6.0, 1.5]
+        self.cmds.camera.side_effect = lambda **kw: (
+            created_cams.append("_maya_mcp_cap_cam") or ("_maya_mcp_cap_cam", "_maya_mcp_cap_camShape")
+        )
+        self.cmds.objExists.side_effect = lambda n: n in (
+            "defaultRenderGlobals", "hardwareRenderingGlobals", "_maya_mcp_cap_cam"
+        ) and n not in deleted
+        self.cmds.attributeQuery.return_value = True
+        self.cmds.getAttr.side_effect = lambda plug, **kw: (
+            attrs[plug][1] if kw.get("type") else attrs[plug][0]
+        )
+
+        def set_attr(plug, val, **kw):
+            modified_state[0] = True
+            if plug in attrs:
+                attrs[plug] = (val, attrs[plug][1])
+
+        self.cmds.setAttr.side_effect = set_attr
+        self.cmds.delete.side_effect = lambda n: deleted.append(n)
+
+        def fake_ogs(**kw):
+            ogs_calls.append(kw)
+            # Undo must be disabled during offscreen rendering.
+            self.assertFalse(undo_state[0])
+            out = self.tmp / ("ogs_%d.png" % len(ogs_calls))
+            qimg = QtGui.QImage(kw["width"], kw["height"], QtGui.QImage.Format_ARGB32)
+            qimg.fill(QtGui.QColor(120, 130, 140, 255))
+            qimg.save(str(out), "PNG")
+            return str(out)
+
+        self.cmds.ogsRender.side_effect = fake_ogs
+        sheet = self.tmp / "quad.jpg"
+        res = mcp_server._call_tool("maya_capture_viewport", {
+            "session_id": self.bridge.session_id,
+            "output_path": str(sheet),
+            "views": ["front_right", "back_right", "back_left", [0.5, 0.5, 1]],
+            "target": ["Hero_GRP"],
+            "shading": "wireframe_on_shaded",
+            "width": 800,
+            "height": 600,
+        })
+        self.assertEqual(len(res["content"]), 2)
+        meta = json.loads(res["content"][0]["text"])
+        self.assertEqual(meta["capture_method"], "ogs_vp2")
+        self.assertEqual(meta["grid"], [2, 2])
+        self.assertEqual(meta["tiles"], ["front_right", "back_right", "back_left", "[0.5,0.5,1]"])
+        self.assertEqual(meta["shading"], "wireframe_on_shaded")
+        self.assertEqual(meta["framed_count"], 1)
+        self.assertEqual(meta["size"], [4.0, 6.0, 3.0])
+        self.assertEqual(meta["center"], [0.0, 3.0, 0.0])
+        self.assertLessEqual(meta["width"], 800)
+        self.assertLessEqual(meta["height"], 600)
+        self.assertEqual(len(ogs_calls), 4)
+        self.assertTrue(undo_state[0])
+        self.assertFalse(modified_state[0])
+        self.assertEqual(deleted, ["_maya_mcp_cap_cam"])
+        self.assertEqual(attrs["defaultRenderGlobals.currentRenderer"][0], "mayaSoftware")
+        self.assertEqual(attrs["hardwareRenderingGlobals.renderMode"][0], 4)
+        # Temporary ogsRender PNGs must be removed.
+        self.assertEqual(list(self.tmp.glob("ogs_*.png")), [])
+
+    def test_managed_frames_falls_back_to_m3dview_and_restores_panel(self):
+        _, QtGui = viewport._qt_modules()
+        panel_state = {"displayAppearance": "smoothShaded", "wireframeOnShaded": False,
+                       "xray": False, "jointXray": False}
+        self.cmds.upAxis.return_value = "y"
+        self.cmds.file.return_value = False
+        self.cmds.undoInfo.return_value = True
+        self.cmds.objExists.return_value = True
+        self.cmds.attributeQuery.return_value = False
+        self.cmds.ogsRender.side_effect = RuntimeError("vp2 unavailable")
+
+        def model_editor(panel, **kw):
+            if kw.get("query"):
+                for k in panel_state:
+                    if kw.get(k):
+                        return panel_state[k]
+                return True
+            if kw.get("edit"):
+                for k in panel_state:
+                    if k in kw:
+                        panel_state[k] = kw[k]
+            return None
+
+        self.cmds.modelEditor.side_effect = model_editor
+
+        def write_fb(path, fmt):
+            qimg = QtGui.QImage(300, 600, QtGui.QImage.Format_RGB32)
+            qimg.fill(QtGui.QColor(90, 90, 90))
+            qimg.save(path, "PNG")
+
+        self.write_image.side_effect = write_fb
+        strip = self.tmp / "anim.png"
+        meta = self.tool("maya_capture_viewport",
+                         session_id=self.bridge.session_id,
+                         output_path=str(strip),
+                         frames=[1, 12, 24],
+                         camera="shot",
+                         shading="xray",
+                         width=900, height=300)
+        self.assertEqual(meta["capture_method"], "m3dview")
+        self.assertEqual(meta["frames"], [1.0, 12.0, 24.0])
+        self.assertEqual(meta["grid"], [3, 1])
+        self.assertEqual(meta["tiles"], ["f1", "f12", "f24"])
+        self.assertEqual(meta["camera"], "shot")
+        self.assertEqual(panel_state, {"displayAppearance": "smoothShaded", "wireframeOnShaded": False,
+                                       "xray": False, "jointXray": False})
         self.assert_restored()

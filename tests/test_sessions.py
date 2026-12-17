@@ -280,6 +280,66 @@ class Sessions(OfflineCase):
         self.assertEqual(parsed["stdout"], "中文成功")
         self.assertEqual(parsed["session_id"], bridge.session_id)
 
+    def test_scene_snapshot_cached_in_health_refreshed_on_exec_and_watchers_cleaned_up(self):
+        state = {"file": "", "modified": False, "up_axis": "y", "linear_unit": "cm", "fps": 24.0}
+        self.cmds.file.side_effect = lambda **kw: state["file"] if kw.get("sceneName") else state["modified"]
+        self.cmds.upAxis.side_effect = lambda **kw: state["up_axis"]
+        self.cmds.currentUnit.side_effect = lambda **kw: state["linear_unit"] if kw.get("linear") else "film"
+        self.om.MTime.return_value.asUnits.side_effect = lambda unit: state["fps"]
+        next_cid = iter(range(101, 200))
+        registered = {}
+        removed = []
+
+        def add_cb(event, fn):
+            cid = next(next_cid)
+            registered[event] = (cid, fn)
+            return cid
+
+        self.om.MEventMessage.addEventCallback.side_effect = add_cb
+        self.om.MMessage.removeCallback.side_effect = lambda cid: removed.append(cid)
+        self.bind.side_effect = [Mock(server_address=(config.DEFAULT_HOST, 49201))]
+        with redirect_stdout(io.StringIO()):
+            bridge = server.agent_server()
+        self.endpoints[bridge.port] = bridge
+        self.assertEqual(len(bridge._scene_callbacks), len(server._SCENE_EVENTS))
+        self.cmds.scriptJob.assert_not_called()
+
+        # list reads cached snapshot from /health without touching Maya cmds.
+        self.cmds.reset_mock()
+        listed = self.tool("maya_session", action="list")["sessions"]
+        self.assertEqual(self.cmds.mock_calls, [])
+        self.assertEqual(listed[0]["scene"], {
+            "file": None, "modified": False, "up_axis": "y", "linear_unit": "cm", "fps": 24.0,
+        })
+
+        # OpenMaya event callback refreshes the snapshot without needing an exec call.
+        state.update(linear_unit="m", fps=30.0)
+        registered["linearUnitChanged"][1](None)
+        self.cmds.reset_mock()
+        after_event = self.tool("maya_session", action="list", session_id=bridge.session_id)
+        self.assertEqual(self.cmds.mock_calls, [])
+        self.assertEqual((after_event["scene"]["linear_unit"], after_event["scene"]["fps"]), ("m", 30.0))
+
+        # Exec updates the scene; Bridge refreshes snapshot on main thread after execution.
+        def mutate_scene():
+            state.update(file="D:/scenes/hero.ma", modified=True, up_axis="z", linear_unit="m", fps=60.0)
+        self.main.mutate_scene = mutate_scene
+        self.tool("maya_exec", session_id=bridge.session_id, code="mutate_scene()")
+        self.cmds.reset_mock()
+        detail = self.tool("maya_session", action="list", session_id=bridge.session_id)
+        self.assertEqual(self.cmds.mock_calls, [])
+        self.assertEqual(detail["scene"], {
+            "file": "D:/scenes/hero.ma", "modified": True, "up_axis": "z", "linear_unit": "m", "fps": 60.0,
+        })
+
+        # Stopping the Bridge cleans up all registered MEventMessage callbacks.
+        expected_cids = list(bridge._scene_callbacks)
+        removed.clear()
+        bridge.stop()
+        self.assertEqual(removed, expected_cids)
+        self.assertEqual(bridge._scene_callbacks, [])
+        self.cmds.scriptJob.assert_not_called()
+
 
 class Shutdown(OfflineCase):
     def test_reject_busy_dirty_and_require_id(self):

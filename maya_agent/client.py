@@ -181,9 +181,12 @@ def _discover(session_id=None, *, launch_id=None, timeout=0.5):
                 raise MayaExecError("Bridge identity changed", error_code=protocol.ERR_SESSION,
                                     execution_state="not_started")
             continue
-        found.append(dict(session_id=live["session_id"], mode=live["mode"],
-                          version=live["maya_version"], busy=live["busy"],
-                          pid=live["pid"], port=live["port"]))
+        route = dict(session_id=live["session_id"], mode=live["mode"],
+                     version=live["maya_version"], busy=live["busy"],
+                     pid=live["pid"], port=live["port"])
+        if isinstance(live.get("scene"), dict):
+            route["scene"] = live["scene"]
+        found.append(route)
     return found, unreachable
 
 
@@ -194,7 +197,10 @@ def _routes(session_id=None, *, launch_id=None, timeout=0.5):
 
 
 def _session_info(route):
-    return {key: route[key] for key in ("session_id", "mode", "version", "busy", "pid")}
+    info = {key: route[key] for key in ("session_id", "mode", "version", "busy", "pid")}
+    if isinstance(route.get("scene"), dict):
+        info["scene"] = route["scene"]
+    return info
 
 
 def sessions(session_id=None, *, launch_id=None, timeout=0.5):
@@ -327,14 +333,19 @@ def exec_code(*, code_file=None, code=None, session_id=None,
 
 
 def capture_viewport(output_path=None, *, width=1280, height=720, camera=None, frame=None,
+                     views=None, frames=None, target=None, distance=None, shading=None,
                      session_id=None, timeout=protocol.DEFAULT_TIMEOUT):
     """One dedicated GUI capture; never replay a failed POST through /exec."""
     data = dict(output_path=str(output_path) if isinstance(output_path, Path) else output_path,
                 width=width, height=height, camera=camera, frame=frame, timeout=timeout)
+    for key, value in (("views", views), ("frames", frames), ("target", target),
+                       ("distance", distance), ("shading", shading)):
+        if value is not None:
+            data[key] = value
     protocol.parse_capture_request(data)
     if output_path is not None:
         data["output_path"] = str(Path(output_path).absolute())
-    target = _target(session_id, gui=True)
-    result = _post(target, "/capture_viewport", data)
-    result["session_id"] = target["session_id"]
+    route = _target(session_id, gui=True)
+    result = _post(route, "/capture_viewport", data)
+    result["session_id"] = route["session_id"]
     return result
