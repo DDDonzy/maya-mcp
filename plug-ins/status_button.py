@@ -107,7 +107,9 @@ class StatusButton(QtWidgets.QAbstractButton):
         self._state = "stopped"
         self._session = None
         self._card = None
+        self._hovered = False
         self._icon = QtSvg.QSvgRenderer(str(_ICON), self)
+        self._icon_cache = None
         self.setObjectName("mayaMCPStatus")
         self.setAccessibleName("Maya MCP")
         self.setContextMenuPolicy(Qt.PreventContextMenu)
@@ -152,16 +154,55 @@ class StatusButton(QtWidgets.QAbstractButton):
         else:
             self._pulse.stop()
 
+    def _highlight_pixmap(self, pixmap):
+        active = self.style().generatedIconPixmap(
+            QtGui.QIcon.Active, pixmap, QtWidgets.QStyleOption())
+        if active.isNull() or active.toImage() == pixmap.toImage():
+            # Non-Maya styles (such as offscreen Fusion) leave Active icons unchanged;
+            # match Maya's native icon hover highlight (+50 HSV value, alpha preserved).
+            image = pixmap.toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+            for y in range(image.height()):
+                for x in range(image.width()):
+                    color = image.pixelColor(x, y)
+                    if color.alpha():
+                        h, s, v, a = color.getHsv()
+                        color.setHsv(h, s, min(255, v + 50), a)
+                        image.setPixelColor(x, y, color)
+            active = QtGui.QPixmap.fromImage(image)
+        active.setDevicePixelRatio(pixmap.devicePixelRatio())
+        return active
+
+    def _icon_pixmap(self, side, active):
+        dpr = self.devicePixelRatioF()
+        key = (side, dpr)
+        if self._icon_cache is None or self._icon_cache[0] != key:
+            px = max(1, round(side * dpr))
+            normal = QtGui.QPixmap(px, px)
+            normal.setDevicePixelRatio(dpr)
+            normal.fill(Qt.transparent)
+            icon_painter = QtGui.QPainter(normal)
+            icon_painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            icon_painter.scale(side / 24, side / 24)
+            self._icon.render(icon_painter, QtCore.QRectF(1, 1, 22, 22))
+            icon_painter.end()
+            self._icon_cache = (key, normal, self._highlight_pixmap(normal))
+        return self._icon_cache[2 if active else 1]
+
     def paintEvent(self, event):
+        side = min(self.width(), self.height())
+        if side <= 0:
+            return
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        # Match Maya's native symbolButton: no hover/press box on the stretched slot,
+        # only brighten the centered icon artwork on hover.
+        ox = (self.width() - side) // 2
+        oy = (self.height() - side) // 2
+        active = (self._hovered or self.underMouse()) and not self.isDown()
+        painter.drawPixmap(ox, oy, self._icon_pixmap(side, active))
         bg = self.palette().color(QtGui.QPalette.Window)
-        surface = bg.darker(115) if self.isDown() else bg.lighter(122) if self.underMouse() else bg
-        painter.fillRect(self.rect(), surface)
-        side = min(self.width(), self.height())
-        painter.translate((self.width() - side) / 2, (self.height() - side) / 2)
+        painter.translate(ox, oy)
         painter.scale(side / 24, side / 24)
-        self._icon.render(painter, QtCore.QRectF(1, 1, 22, 22))
         center = QtCore.QPointF(18.5, 18.5)
         color = QtGui.QColor(_COLORS[self._state])
         painter.setPen(Qt.NoPen)
@@ -199,13 +240,23 @@ class StatusButton(QtWidgets.QAbstractButton):
         if self._card is not None:
             self._card.hide()
 
+    def changeEvent(self, event):
+        if event.type() == QtCore.QEvent.StyleChange:
+            self._icon_cache = None
+        super().changeEvent(event)
+
     def enterEvent(self, event):
+        self._hovered = True
         self._hover.start(350)
         self.update()
+        if isinstance(event, QtGui.QEnterEvent):
+            super().enterEvent(event)
 
     def leaveEvent(self, event):
+        self._hovered = False
         self._dismiss()
         self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         self._dismiss()
@@ -221,10 +272,13 @@ class StatusButton(QtWidgets.QAbstractButton):
 
     def showEvent(self, event):
         self._sync_pulse()
+        super().showEvent(event)
 
     def hideEvent(self, event):
+        self._hovered = False
         self._pulse.stop()
         self._dismiss()
+        super().hideEvent(event)
 
     def dispose(self):
         if not isValid(self) or self._host is None:
@@ -233,6 +287,8 @@ class StatusButton(QtWidgets.QAbstractButton):
         # Detach Python callbacks while the Qt objects are still alive.
         if isValid(self._host):
             self._host.removeEventFilter(self)
+        self._hovered = False
+        self._icon_cache = None
         self._pulse.stop()
         self._dismiss()
         self.hide()
