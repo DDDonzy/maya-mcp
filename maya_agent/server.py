@@ -69,7 +69,7 @@ def _error(status, code, message, state="not_started", **extra):
 
 
 def _targeted(handler):
-    """Check identity on the actual operation, not only on the earlier health GET."""
+    """Check identity and product version before any Maya dispatch, even for old clients."""
     @wraps(handler)
     def checked(self, body=None):
         try:
@@ -77,6 +77,9 @@ def _targeted(handler):
                 raise protocol.BadRequest("session_id is required")
             if body["session_id"] != self.session_id:
                 return _error(409, protocol.ERR_SESSION, "session_id does not match this Bridge")
+            mismatch = protocol.version_error(self.session_id, body.get("client_version"), __version__)
+            if mismatch:
+                return 409, dict(ok=False, **mismatch)
             return handler(self, body)
         except protocol.BadRequest as exc:
             return _error(400, protocol.ERR_BAD_REQUEST, exc)
@@ -457,16 +460,12 @@ class MayaAgentServer:
     def handle_capture_viewport(self, body):
         opts = protocol.parse_capture_request(body)
         timeout = opts.pop("timeout")
-        if self._headless:
-            return _error(409, protocol.ERR_MODE, "capture requires GUI Maya")
 
         def capture():
-            if not any(opts[k] is not None for k in ("views", "frames", "target", "distance", "shading")):
-                return viewport.capture_active_viewport(
-                    output_path=opts["output_path"], width=opts["width"], height=opts["height"],
-                    camera=opts["camera"], frame=opts["frame"],
-                )
-            return viewport.capture_active_viewport(**opts)
+            try:
+                return viewport.capture_active_viewport(**opts)
+            finally:
+                self._refresh_scene_snapshot()
 
         return 200, dict(ok=True, **self._run_callable_on_main(self._schedule, capture, timeout))
 

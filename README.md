@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-Maya MCP (`maya-agent`) connects AI clients to Autodesk Maya on your machine through the Model Context Protocol. Ask your assistant to inspect a scene, run Maya Python scripts, capture a viewport, or launch a separate headless instance for batch work.
+Maya MCP (`maya-agent`) connects AI clients to Autodesk Maya on your machine through the Model Context Protocol. Ask your assistant to inspect a scene, run Maya Python scripts, render camera previews in GUI or headless Maya, or launch a separate headless instance for batch work.
 
 Maya MCP uses the Python and Qt libraries bundled with Maya. No additional Python packages or client plug-ins are required. It targets Maya 2022-2027 (Python 3.7-3.13). The service can execute Python code, so use it only on a trusted local machine.
 
@@ -22,7 +22,7 @@ Please install and configure Maya MCP: https://github.com/DDDonzy/maya-mcp.git
 3. Add maya-agent to this client's MCP configuration, preserving other servers and settings.
    Set command to the selected mayapy.exe, args to a list containing only the absolute path to mcp_server.py, and PYTHONUTF8=1 in env.
 4. Set maya_version (for example, "2024") in the repository's config.local.json (git-ignored; see config.example.json), preserving other settings.
-5. Verify that initialize (version 2.1.0) and tools/list return the three tools (maya_session, maya_exec, maya_capture_viewport) without launching Maya.
+5. Without launching Maya, verify initialize (serverInfo.version 2.1.1) and the three tools in tools/list (maya_session, maya_exec, maya_capture_viewport).
 ```
 
 ### Option 2: Configure the client manually
@@ -43,6 +43,8 @@ Please install and configure Maya MCP: https://github.com/DDDonzy/maya-mcp.git
 ```
 
 3. Reload the client's MCP configuration and check that `maya-agent` is connected and lists three tools. [Select a default Maya version](./docs/en/mcp-tools.md#maya_session) before asking your assistant to launch a new instance for the first time.
+
+**Upgrading?** The MCP server or CLI and the in-Maya Bridge must use the exact same release, including the patch number. [Update both ends](./docs/en/usage.md) before reconnecting.
 
 ---
 

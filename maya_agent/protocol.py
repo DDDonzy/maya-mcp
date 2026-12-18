@@ -33,6 +33,7 @@ ERR_TIMEOUT = "timeout"
 ERR_INTERNAL = "internal"
 ERR_BUSY = "busy"
 ERR_SESSION = "session_mismatch"
+ERR_VERSION = "version_mismatch"
 ERR_MODE = "wrong_mode"
 ERR_UNSAVED = "unsaved_changes"
 ERR_EXECUTION = "execution_error"
@@ -71,6 +72,23 @@ class BadRequest(ValueError):
 def encode_json(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
         "utf-8", errors="backslashreplace"
+    )
+
+
+def version_error(session_id, client_version, bridge_version):
+    """Both sides must run the exact same product release, independent of Maya's year."""
+    if not isinstance(client_version, str) or not client_version:
+        client_version = None
+    if not isinstance(bridge_version, str) or not bridge_version:
+        bridge_version = None
+    if client_version is not None and client_version == bridge_version:
+        return None
+    return dict(
+        error_code=ERR_VERSION, execution_state="not_started", session_id=session_id,
+        client_version=client_version, bridge_version=bridge_version,
+        error=("Maya MCP version mismatch (client %s, Bridge %s). Save your work, load the same "
+               "release on both sides and reconnect to get a new session_id."
+               % (client_version or "missing", bridge_version or "missing")),
     )
 
 
@@ -138,6 +156,45 @@ def _parse_view(item):
     raise BadRequest("each view must be a preset name or a 3-number [x, y, z] vector")
 
 
+def capture_grid(count):
+    """Columns and rows for a validated tile count, in wire order."""
+    if count <= 3:
+        return [count, 1]
+    if count == 4:
+        return [2, 2]
+    if count <= 6:
+        return [3, 2]
+    if count <= 9:
+        return [3, 3]
+    return [4, 3]
+
+
+def _fmt_num(val):
+    rounded = round(float(val), 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return "%g" % rounded
+
+
+def capture_labels(views, frames):
+    if frames:
+        return ["f" + str(int(f) if float(f).is_integer() else f) for f in frames]
+    if views and len(views) > 1:
+        return [v if isinstance(v, str) else "[%s]" % ",".join(_fmt_num(c) for c in v) for v in views]
+    return [None]
+
+
+def validate_isolate(isolate, target):
+    if type(isolate) is not bool:
+        raise BadRequest("'isolate' must be a boolean")
+    if isolate:
+        if not isinstance(target, list) or not target:
+            raise BadRequest("'isolate' requires a non-empty 'target' list")
+        for name in target:
+            if not isinstance(name, str) or not name.strip() or any(c in name for c in ".*?[]"):
+                raise BadRequest("'isolate' requires literal DAG names or paths, not patterns or components")
+
+
 def parse_capture_request(body) -> dict:
     """Validate a POST /capture_viewport body and return normalized options."""
     if not isinstance(body, dict):
@@ -200,6 +257,9 @@ def parse_capture_request(body) -> dict:
                 raise BadRequest("'target' items must be non-empty strings")
             target.append(item.strip())
 
+    isolate = body.get("isolate", False)
+    validate_isolate(isolate, target)
+
     raw_distance = body.get("distance")
     distance = None
     if raw_distance is not None:
@@ -231,6 +291,7 @@ def parse_capture_request(body) -> dict:
         "views": views,
         "frames": frames,
         "target": target,
+        "isolate": isolate,
         "distance": distance,
         "shading": shading,
         "timeout": timeout,

@@ -75,21 +75,25 @@ TOOLS = [
               "args": {"type": "array", "items": _STRING}, "profile": _BOOL,
           }, required=["session_id"]),
     _tool("maya_capture_viewport",
-          "Capture GUI viewport or offscreen VP2 contact sheet (JPEG default; PNG via .png output_path). "
-          "Returns metadata and inline image (default return_image=true). "
-          "Use views (1-6 presets or [x,y,z]) or frames (2-12) for grids; width/height bound total output.", {
+          "Render a VP2 camera preview via ogsRender, not a screenshot of panel overlays or isolation. "
+          "Defaults: active camera in GUI; three_quarter in headless (session_id required). "
+          "Use views or frames for grids; width/height bound total output. Returns metadata and inline JPEG "
+          "(PNG via .png output_path; return_image=false for metadata only).", {
               **_TARGET,
               "output_path": {"type": "string", "minLength": 1,
                               "description": "Optional .jpg/.jpeg or .png path (overwritten on success). Defaults to temp .jpg."},
-              "camera": _NONEMPTY, "frame": {"type": "number"},
+              "camera": {**_NONEMPTY, "description": "Camera transform or shape; mutually exclusive with views."},
+              "frame": {"type": "number"},
               "views": {"type": "array", "minItems": 1, "maxItems": protocol.MAX_VIEWS,
                         "items": {"anyOf": [_NONEMPTY, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
                         "description": "1-6 presets (front/back/left/right/top/bottom/three_quarter/front_right/front_left/back_right/back_left) or [x,y,z] vectors."},
               "frames": {"type": "array", "minItems": 2, "maxItems": protocol.MAX_FRAMES,
                          "items": {"type": "number"},
-                         "description": "2-12 frame numbers for an animation strip."},
+                         "description": "2-12 frame numbers; no frame and at most one view."},
               "target": {"type": "array", "minItems": 1, "items": _NONEMPTY,
-                         "description": "Optional node/group names to frame (default all visible geometry)."},
+                         "description": "Frame nodes/groups. Keeps other objects by default."},
+              "isolate": {"type": "boolean", "default": False,
+                          "description": "Requires literal target DAG paths/names. Draw only their visible meshes and NURBS surfaces; no panel changes."},
               "distance": {"type": "number", "exclusiveMinimum": 0,
                            "description": "Camera distance in scene linear units (default auto-fit)."},
               "shading": {"type": "string", "enum": list(protocol.SHADING_MODES)},

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from http.client import HTTPException
 from pathlib import Path
 
-from . import config, protocol, registry
+from . import __version__, config, protocol, registry
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -123,7 +123,7 @@ def _probe(port, timeout):
         code, body = request("GET", "/health", port, timeout=timeout)
     except (OSError, HTTPException) as exc:
         return ("dead" if _is_connection_refused(exc) else "unreachable"), None
-    if code == 200 and isinstance(body, dict) and "server_version" in body:
+    if code == 200 and isinstance(body, dict):
         if body.get("ok") is True and isinstance(body.get("busy"), bool):
             return "live", body
         if body.get("ok") is False:
@@ -181,10 +181,11 @@ def _discover(session_id=None, *, launch_id=None, timeout=0.5):
                 raise MayaExecError("Bridge identity changed", error_code=protocol.ERR_SESSION,
                                     execution_state="not_started")
             continue
+        # Keep incompatible sessions in the candidate set: dropping one could select a different window.
         route = dict(session_id=live["session_id"], mode=live["mode"],
-                     version=live["maya_version"], busy=live["busy"],
-                     pid=live["pid"], port=live["port"])
-        if isinstance(live.get("scene"), dict):
+                     version=live["maya_version"], bridge_version=live.get("server_version"),
+                     busy=live["busy"], pid=live["pid"], port=live["port"])
+        if route["bridge_version"] == __version__ and isinstance(live.get("scene"), dict):
             route["scene"] = live["scene"]
         found.append(route)
     return found, unreachable
@@ -197,10 +198,19 @@ def _routes(session_id=None, *, launch_id=None, timeout=0.5):
 
 
 def _session_info(route):
-    info = {key: route[key] for key in ("session_id", "mode", "version", "busy", "pid")}
-    if isinstance(route.get("scene"), dict):
+    info = {key: route[key] for key in ("session_id", "mode", "version", "bridge_version", "busy", "pid")}
+    mismatch = protocol.version_error(route["session_id"], __version__, route["bridge_version"])
+    if mismatch:
+        info.update(mismatch)
+    elif isinstance(route.get("scene"), dict):
         info["scene"] = route["scene"]
     return info
+
+
+def _require_version(target):
+    mismatch = protocol.version_error(target["session_id"], __version__, target.get("bridge_version"))
+    if mismatch:
+        raise MayaExecError(**mismatch)
 
 
 def sessions(session_id=None, *, launch_id=None, timeout=0.5):
@@ -219,26 +229,20 @@ def single_session(candidates):
     return candidates[0]
 
 
-def _target(session_id, *, gui=False, timeout=0.5):
+def _target(session_id, *, implicit_gui=False, timeout=0.5):
     matches, unreachable = _discover(session_id, timeout=timeout)
     if session_id is not None:
         if not matches and unreachable:
             raise MayaExecError("Bridge did not respond during discovery",
                                 session_id=session_id, error_code="session_unreachable",
                                 execution_state="not_started")
-        if gui:
-            gui_sessions = [item for item in matches if item["mode"] == "gui"]
-            if matches and not gui_sessions:
-                raise MayaExecError("capture requires GUI Maya", error_code=protocol.ERR_MODE,
-                                    execution_state="not_started")
-            matches = gui_sessions
         return single_session(matches)
 
-    if gui:
+    if implicit_gui:
         gui_sessions = [item for item in matches if item["mode"] == "gui"]
         gui_unreachable = [item for item in unreachable if item["mode"] == "gui"]
         if matches and not gui_sessions and not gui_unreachable:
-            raise MayaExecError("capture requires GUI Maya", error_code=protocol.ERR_MODE,
+            raise MayaExecError("Specify session_id to capture a headless Maya scene", error_code=protocol.ERR_MODE,
                                 execution_state="not_started")
         matches, unreachable = gui_sessions, gui_unreachable
 
@@ -253,7 +257,8 @@ def _target(session_id, *, gui=False, timeout=0.5):
 
 def _post(target, path, data):
     """Never fall back to port-only requests or retry uncertain mutations."""
-    payload = dict(data, session_id=target["session_id"])
+    _require_version(target)
+    payload = dict(data, session_id=target["session_id"], client_version=__version__)
     try:
         code, body = request("POST", path, target["port"], payload, timeout=data["timeout"] + 15)
     except (OSError, HTTPException) as exc:
@@ -333,19 +338,38 @@ def exec_code(*, code_file=None, code=None, session_id=None,
 
 
 def capture_viewport(output_path=None, *, width=1280, height=720, camera=None, frame=None,
-                     views=None, frames=None, target=None, distance=None, shading=None,
+                     views=None, frames=None, target=None, isolate=False, distance=None, shading=None,
                      session_id=None, timeout=protocol.DEFAULT_TIMEOUT):
-    """One dedicated GUI capture; never replay a failed POST through /exec."""
+    """Capture the specified Bridge, or the unique GUI if no ID was given."""
     data = dict(output_path=str(output_path) if isinstance(output_path, Path) else output_path,
                 width=width, height=height, camera=camera, frame=frame, timeout=timeout)
+    if isolate is not False:
+        data["isolate"] = isolate
     for key, value in (("views", views), ("frames", frames), ("target", target),
                        ("distance", distance), ("shading", shading)):
         if value is not None:
             data[key] = value
-    protocol.parse_capture_request(data)
+    opts = protocol.parse_capture_request(data)
     if output_path is not None:
         data["output_path"] = str(Path(output_path).absolute())
-    route = _target(session_id, gui=True)
+    route = _target(session_id, implicit_gui=True)
     result = _post(route, "/capture_viewport", data)
+    if isolate and result.get("isolate") is not True:
+        raise MayaExecError("Bridge did not confirm isolation; refusing the image",
+                            error_code="isolation_unconfirmed", execution_state="completed")
+    labels = protocol.capture_labels(opts["views"], opts["frames"])
+    if len(labels) > 1:
+        expected = dict(grid=protocol.capture_grid(len(labels)), tiles=labels)
+        if opts["frames"]:
+            expected["frames"] = opts["frames"]
+        else:
+            expected["views"] = opts["views"]
+            if opts["frame"] is not None:
+                expected["frame"] = opts["frame"]
+        mismatched = [key for key, value in expected.items() if result.get(key) != value]
+        if mismatched:
+            raise MayaExecError("Bridge contact sheet mismatch: " + ", ".join(mismatched),
+                                error_code="invalid_response", execution_state="completed",
+                                session_id=route["session_id"])
     result["session_id"] = route["session_id"]
     return result

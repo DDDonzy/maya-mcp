@@ -158,7 +158,9 @@ def run_maya(
                 unreachable=[{k: item[k] for k in ("session_id", "mode", "version")} for item in unknown],
             )
         if matches:
-            return dict(client._session_info(client.single_session(matches)), reused=True)
+            target = client.single_session(matches)
+            client._require_version(target)
+            return dict(client._session_info(target), reused=True)
 
     resolve = config.get_maya_gui_path if gui else config.get_mayapy_path
     executable = Path(path or resolve(version=version))
@@ -194,6 +196,7 @@ def run_maya(
         matches = client.sessions(launch_id=launch_id)
         if matches:
             session = client.single_session(matches)
+            client._require_version(session)
             if session["mode"] != mode or not _version_matches(session["version"], expected):
                 raise client.MayaExecError(
                     "unexpected Maya identity after launch: %s (%s %s)"

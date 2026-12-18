@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
-from maya_agent import capture, client, protocol
+from maya_agent import __version__, capture, client, protocol
 from tests.support import OfflineCase
 
 
@@ -59,7 +59,8 @@ class Execution(OfflineCase):
                      {"session_id": self.sid, "code": "1", "timeout": float("nan")}):
             self.assertEqual(self.tool("maya_exec", error=True, **args)["error_code"], "bad_request")
         self.request.assert_not_called()
-        self.assertEqual(self.bridge.handle_exec({"session_id": self.sid, "code": "x"})[0], 400)
+        request = dict(session_id=self.sid, client_version=__version__, code="x")
+        self.assertEqual(self.bridge.handle_exec(request)[0], 400)
 
     def test_pending_timeout_cancels_even_late_callback_and_releases_lock(self):
         pending = []
@@ -149,7 +150,7 @@ class Execution(OfflineCase):
     def test_headless_interrupt_preserves_output_and_pump_serves_next_request(self):
         bridge = self.attach(mode="headless")
         bridge._httpd = object()  # run the real pump without binding a listener
-        params = dict(session_id=bridge.session_id, filename="<agent>", argv=[], timeout=2)
+        params = dict(session_id=bridge.session_id, client_version=__version__, filename="<agent>", argv=[], timeout=2)
 
         def requests():
             try:

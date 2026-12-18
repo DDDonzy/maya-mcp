@@ -40,7 +40,7 @@ def _execute(args):
         return client.capture_viewport(
             output_path=args.output, width=args.width, height=args.height,
             camera=args.camera, frame=args.frame, views=views, frames=args.frames,
-            target=args.target, distance=args.distance, shading=args.shading, **target,
+            target=args.target, isolate=args.isolate, distance=args.distance, shading=args.shading, **target,
         )
     if args.cmd == "shutdown":
         return client.shutdown(**target)
@@ -79,20 +79,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", help="discover live sessions or inspect one")
 
-    cv = sub.add_parser("capture_viewport", help="capture GUI Maya viewport screenshot (JSON)")
+    cv = sub.add_parser("capture_viewport", help="render a VP2 preview (GUI or explicit headless session, JSON)")
     cv.add_argument("--output", help="output .jpg/.jpeg or .png path (default unique temp .jpg)")
     cv.add_argument("--width", type=int, default=1280,
                     help="image width in pixels (default %(default)s)")
     cv.add_argument("--height", type=int, default=720,
                     help="image height in pixels (default %(default)s)")
-    cv.add_argument("--camera", help="camera transform/shape name (default active panel camera)")
+    cv.add_argument("--camera", help="camera transform/shape (default active GUI camera or headless three_quarter)")
     cv.add_argument("--frame", type=float, help="frame to capture (default current timeline frame)")
     cv.add_argument("--view", action="append", metavar="VIEW",
                     help="view preset or x,y,z direction (repeatable, 1-6; creates contact sheet)")
     cv.add_argument("--frames", nargs="+", type=float, metavar="FRAME",
                     help="2-12 frame numbers to capture as a contact strip")
     cv.add_argument("--target", action="append", metavar="NODE",
-                    help="node or group name to frame (repeatable)")
+                    help="node or group to frame (repeatable; keeps other objects by default)")
+    cv.add_argument("--isolate", action="store_true",
+                    help="draw only visible meshes and NURBS surfaces under --target, without changing panels")
     cv.add_argument("--distance", type=float, help="override camera distance in scene linear units")
     cv.add_argument("--shading", choices=protocol.SHADING_MODES, help="viewport shading mode")
 

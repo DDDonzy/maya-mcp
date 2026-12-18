@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from maya_agent import client, config, launcher, registry, server
+from maya_agent import __version__, client, config, launcher, registry, server
 from maya_agent.server import BridgeHTTPServer
 from tests.support import OfflineCase
 
@@ -100,10 +100,17 @@ class Sessions(OfflineCase):
         self.assertEqual((err.exception.error_code, len(err.exception.details["candidates"])),
                          ("ambiguous_session", 2))
         self.assertEqual(self.tool("maya_capture_viewport", error=True,
-                                   session_id=other.session_id)["error_code"], "wrong_mode")
+                                   session_id=other.session_id)["error_code"], "busy")
         self.assertEqual(self.cmds.mock_calls, [])
         self.assertNotIn("/context", server.Handler.routes)
         self.assertEqual(self.tool("maya_exec", session_id=gui.session_id, code="print(1)")["stdout"], "1")
+
+    def test_headless_capture_requires_an_explicit_id_even_with_only_one_live_bridge(self):
+        self.attach(mode="headless")
+        failure = self.tool("maya_capture_viewport", error=True, camera="persp")
+        self.assertEqual((failure["error_code"], failure["execution_state"]), ("wrong_mode", "not_started"))
+        self.assertIn("session_id", failure["error"])
+        self.assertTrue(all(args[0] == "GET" for args, _ in self.request.call_args_list))
 
     def test_cli_never_silently_routes_a_legacy_port_argument(self):
         bridge = self.attach()
@@ -341,6 +348,98 @@ class Sessions(OfflineCase):
         self.cmds.scriptJob.assert_not_called()
 
 
+class ProductVersions(OfflineCase):
+    def test_mismatch_is_diagnostic_only_even_for_plain_capture_and_reuse(self):
+        bridge = self.attach()
+        bridge._scene_snapshot = {"file": "scene.ma"}
+        _, live = bridge.handle_health()
+        health = self.replace(bridge, "handle_health")
+        for version in ("2.1.0", "2.1.2", __version__ + " ", None):
+            with self.subTest(version=version):
+                body = dict(live, server_version=version)
+                if version is None:
+                    del body["server_version"]
+                health.return_value = 200, body
+                sid = bridge.session_id
+                diagnostic = self.tool("maya_session", action="list", session_id=sid)
+                self.assertEqual(self.tool("maya_session", action="list")["sessions"], [diagnostic])
+                self.assertEqual(self.cli("status", "--session-id", sid), (0, diagnostic))
+                self.assertEqual(diagnostic["version"], "2024")
+                self.assertNotIn("scene", diagnostic)
+                self.assertNotIn("port", diagnostic)
+                status, cli_error = self.cli("capture_viewport")
+                self.assertNotEqual(status, 0)
+                errors = [
+                    diagnostic, cli_error,
+                    self.tool("maya_capture_viewport", error=True, session_id=sid),
+                    self.tool("maya_capture_viewport", error=True, frames=[1, 12, 24]),
+                    self.tool("maya_exec", error=True, session_id=sid, code="pass"),
+                    self.tool("maya_session", error=True, action="shutdown", session_id=sid),
+                    self.tool("maya_session", error=True, action="start", mode="gui", version="2024", reuse=True),
+                ]
+                for error in errors:
+                    self.assertEqual((error["error_code"], error["execution_state"]), ("version_mismatch", "not_started"))
+                    self.assertEqual((error["session_id"], error["client_version"], error["bridge_version"]),
+                                     (sid, __version__, version))
+                    self.assertIn("reconnect", error["error"])
+        self.assertTrue(all(args[0] == "GET" for args, _ in self.request.call_args_list))
+        launcher.subprocess.Popen.assert_not_called()
+        launcher._spawn_windows_interactive.assert_not_called()
+        self.maya.utils.executeDeferred.assert_not_called()
+
+    def test_bridge_rejects_old_clients_before_scheduling_any_operation(self):
+        bridge = self.attach()
+        schedule = self.replace(bridge, "_schedule", side_effect=AssertionError("unexpected dispatch"))
+        for path, method in server.Handler.routes.items():
+            for version in (None, "2.1.0", "2.1.2", 2024):
+                with self.subTest(path=path, version=version):
+                    body = {"session_id": bridge.session_id}
+                    if version is not None:
+                        body["client_version"] = version
+                    if path == "/exec":
+                        body.update(code="pass", filename="<agent>", argv=[])
+                    code, reply = getattr(bridge, method)(body)
+                    self.assertEqual((code, reply["ok"], reply["error_code"], reply["execution_state"]),
+                                     (409, False, "version_mismatch", "not_started"))
+                    self.assertEqual((reply["session_id"], reply["bridge_version"]), (bridge.session_id, __version__))
+                    self.assertEqual(reply["client_version"], version if isinstance(version, str) else None)
+        schedule.assert_not_called()
+        self.assertFalse(bridge._closing)
+
+    def test_incompatible_window_is_not_dropped_from_implicit_selection(self):
+        old = self.attach()
+        current = self.attach()
+        _, body = old.handle_health()
+        body.pop("server_version")
+        self.replace(old, "handle_health", return_value=(200, body))
+        listed = self.tool("maya_session", action="list")["sessions"]
+        self.assertEqual({item["session_id"] for item in listed}, {old.session_id, current.session_id})
+        self.assertEqual(self.tool("maya_capture_viewport", error=True)["error_code"], "ambiguous_session")
+        reuse = self.tool("maya_session", error=True, action="start", mode="gui", version="2024", reuse=True)
+        self.assertEqual(reuse["error_code"], "ambiguous_session")
+        error = self.tool("maya_exec", error=True, session_id=old.session_id, code="pass")
+        self.assertEqual(error["error_code"], "version_mismatch")
+        self.assertTrue(all(args[0] == "GET" for args, _ in self.request.call_args_list))
+        self.assertTrue(self.tool("maya_exec", session_id=current.session_id, code="pass")["ok"])
+        launcher.subprocess.Popen.assert_not_called()
+        launcher._spawn_windows_interactive.assert_not_called()
+
+    def test_wrong_product_loaded_at_startup_is_not_retried(self):
+        exe = self.tmp / "mayapy.exe"
+        exe.touch()
+        self.replace(server, "__version__", "2.1.0")
+
+        def spawn(cmd, **kwargs):
+            self.attach(mode="headless", launch_id=re.search("[a-f0-9]{32}", cmd[-1]).group())
+            return Mock()
+
+        launcher.subprocess.Popen.side_effect = spawn
+        error = self.tool("maya_session", error=True, action="start", mode="headless", mayapy_path=str(exe))
+        self.assertEqual((error["error_code"], error["bridge_version"]), ("version_mismatch", "2.1.0"))
+        launcher.subprocess.Popen.assert_called_once()
+        self.assertTrue(all(args[0] == "GET" for args, _ in self.request.call_args_list))
+
+
 class Shutdown(OfflineCase):
     def test_reject_busy_dirty_and_require_id(self):
         bridge = self.attach(mode="headless")
@@ -372,7 +471,7 @@ class Shutdown(OfflineCase):
         self.assertEqual((accepted["status"], accepted["scope"]), ("accepted", "bridge"))
         self.assertTrue(accepted["modified"])
         self.assertTrue(bridge._closing)
-        self.assertEqual(bridge.handle_exec({"session_id": bridge.session_id, "code": "pass",
+        self.assertEqual(bridge.handle_exec({"session_id": bridge.session_id, "client_version": __version__, "code": "pass",
                                              "filename": "<agent>", "argv": []})[0], 503)
         self.maya.standalone.uninitialize.assert_not_called()
 
@@ -401,7 +500,7 @@ class Shutdown(OfflineCase):
         handler._send = Mock()
         for dirty, expected in ((True, 409), (False, 202)):
             self.cmds.file.return_value = dirty
-            raw = json.dumps({"session_id": bridge.session_id}).encode()
+            raw = json.dumps({"session_id": bridge.session_id, "client_version": __version__}).encode()
             handler.headers = {"Content-Length": str(len(raw))}
             handler.rfile = io.BytesIO(raw)
             handler.do_POST()

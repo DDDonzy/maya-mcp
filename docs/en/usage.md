@@ -59,9 +59,17 @@ run_path(r"D:\tools\maya-mcp\plug-ins\ui_installer.py")["install"](manual=True)
 
 If a custom layout hides the Script Editor button from the plug-in, the plug-in warns you and leaves the layout alone. You can still start the Bridge with the first-time setup script.
 
+## Upgrade both ends
+
+On `version_mismatch`, save your work first. Updating the files or restarting the AI client alone does not replace Python modules already loaded in Maya.
+
+1. Point the MCP launch command and the Maya plug-in or connection script at the same release. Restart the MCP server and restart Maya after saving. Do not hot-reload a working scene.
+2. Verify `initialize.serverInfo.version` is `2.1.1` and `tools/list` contains `maya_session`, `maya_exec`, and `maya_capture_viewport`.
+3. Reconnect the Bridge, run `maya_session(action="list")`, and verify the target's `bridge_version` matches exactly. Use the new `session_id`. The `version` field is the Maya version, not the product release.
+
 ## Upgrade from 1.x to 2.x
 
-Restart the MCP client and reconnect using the updated Bridge. Remove port arguments from scripts and launch commands. `serverInfo.version` is now `2.1.0`, and local defaults are stored in git-ignored `config.local.json` (existing `config.json` files are still read on fallback and migrated on the next save, dropping any legacy `port` key).
+Remove port arguments from scripts and launch commands. Local defaults are stored in git-ignored `config.local.json` (existing `config.json` files are still read on fallback and migrated on the next save, dropping any legacy `port` key).
 
 | 1.x tool | 2.x tool | Key changes |
 | --- | --- | --- |
@@ -70,7 +78,7 @@ Restart the MCP client and reconnect using the updated Bridge. Remove port argum
 | `maya_start` | `maya_session(action="start", mode=...)` | Explicit `mode`; `version` and executable path are mutually exclusive; `reuse=True` opt-in |
 | `maya_shutdown` | `maya_session(action="shutdown", session_id=...)` | Requires `session_id`; GUI stays open; dirty headless refuses |
 | `maya_exec_code` / `maya_exec_file` | `maya_exec(session_id=..., ...)` | Merged into one tool; `session_id` required; used for both scene inspection and edits; GUI auto-wraps in one undo chunk |
-| `maya_capture_viewport` | `maya_capture_viewport(...)` | Selects GUI by `session_id`; inline image enabled by default; `M3dView` snapshot or offscreen VP2 multi-view / multi-frame contact sheets with auto-framing and shading |
+| `maya_capture_viewport` | `maya_capture_viewport(...)` | Offscreen VP2 camera previews and contact sheets via `ogsRender`, not panel screenshots. Inline images by default. Specify `session_id` for headless. |
 
 ## Measure connection time
 

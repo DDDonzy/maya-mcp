@@ -8,6 +8,8 @@ the tool ``_meta`` and ``ui://`` resource.
 
 from __future__ import annotations
 
+from . import __version__
+
 VIEWPORT_APP_URI = "ui://maya-agent/viewport"
 VIEWPORT_APP_MIME = "text/html;profile=mcp-app"
 VIEWPORT_APP_META = {
@@ -364,7 +366,7 @@ VIEWPORT_APP_HTML = r"""<!doctype html>
 
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "maya-agent-viewport", version: "2.1.0" },
+    appInfo: { name: "maya-agent-viewport", version: "__MAYA_MCP_VERSION__" },
     appCapabilities: {},
   }).then((res) => {
     notify("ui/notifications/initialized");
@@ -374,4 +376,4 @@ VIEWPORT_APP_HTML = r"""<!doctype html>
 </script>
 </body>
 </html>
-"""
+""".replace("__MAYA_MCP_VERSION__", __version__)

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 发现实例、选择版本、启动或关闭 | [maya_session](#maya_session) | 启动 120 秒，其余 30 秒 |
 | 查询场景或执行 Python | [maya_exec](#maya_exec) | 30 秒 |
-| 截取 GUI 视口或多视角/多帧拼图 | [maya_capture_viewport](#maya_capture_viewport) | 30 秒 |
+| 渲染 GUI 或 Headless 场景的相机预览、拼图 | [maya_capture_viewport](#maya_capture_viewport) | 30 秒 |
 
 ## maya_session
 
@@ -19,9 +19,11 @@ maya_session(action="list")
 maya_session(action="list", session_id="<ID>")
 ```
 
-列出已接入的有效 Bridge，不阻塞 Maya 主线程。每项包含 `session_id`、`mode`、`version`、`busy`、`pid`，以及一份在主线程异步缓存的轻量场景环境头 `scene`（`file`、`modified`、`up_axis`、`linear_unit`、`fps`，在 Bridge 启动、每次 `maya_exec` 后以及场景/单位/轴向事件触发时自动刷新）。没有实例时返回 `{"sessions":[]}`。若发现预算内有已登记 Bridge 未及时响应，还会额外返回 `incomplete: true`、`unreachable_count` 和 `unreachable`。传入 `session_id` 可直接查询单个 Bridge 的状态。
+列出已接入的在线 Bridge，不阻塞 Maya 主线程。每项包含 `session_id`、`mode`、`version`（Maya 版本）、`bridge_version`（Maya MCP 产品版本）、`busy`、`pid`。同版 Bridge 可附带缓存的场景摘要 `scene`（`file`、`modified`、`up_axis`、`linear_unit`、`fps`，在 Bridge 启动、执行或截图后以及场景/单位/轴向事件触发时刷新）。没有实例时返回 `{"sessions":[]}`。若发现预算内有已登记 Bridge 未及时响应，还会额外返回 `incomplete: true`、`unreachable_count` 和 `unreachable`。传入 `session_id` 可直接查询单个 Bridge 的状态。
 
-**`maya_exec` 和关闭（`shutdown`）始终必须传入 `session_id`。** 省略 ID 时，`maya_capture_viewport` 必须满足仅存在唯一在线 GUI 且无不可达 GUI 候选，否则返回 `ambiguous_session`。
+**两端的 Maya MCP 产品版本必须完全一致，包括补丁号。** 版本不同或缺失时，`list` 对该实例只返回诊断信息，不返回 `scene`。执行、截图（包括普通单图）、复用和关闭均报 `version_mismatch`，附带 `execution_state="not_started"`、`session_id`、`client_version` 和 `bridge_version`（缺失为 `null`）。不会跳过不匹配的窗口改选其他窗口，也不会自动重启、重试或降级。请[同时更新两端并重新接入](./usage.md#同时更新两端)。
+
+**`maya_exec` 和关闭（`shutdown`）始终必须传入 `session_id`。** `maya_capture_viewport` 可指定 GUI 或 Headless 的 ID。省略 ID 时，只会选择唯一在线且没有其他不可达候选的 GUI；多个 GUI 或 GUI 探测不完整时返回 `ambiguous_session`。不会自动选择 Headless。
 
 ### 选择版本
 
@@ -74,33 +76,40 @@ maya_exec(session_id="<ID>", file_path="D:/pipeline/check.py", args=["--summary"
 ## maya_capture_viewport
 
 ```python
-maya_capture_viewport(session_id="<GUI ID>", camera="persp", frame=12)
+maya_capture_viewport(session_id="<ID>", camera="persp", frame=12)
 maya_capture_viewport(
-    session_id="<GUI ID>",
+    session_id="<ID>",
     views=["front_right", "back_right", "back_left", "front_left"],
     shading="smooth",
 )
 maya_capture_viewport(
-    session_id="<GUI ID>",
+    session_id="<ID>",
     views=["front_right", "top"],
     target=["Hero_GRP"],
     shading="wireframe_on_shaded",
 )
-maya_capture_viewport(session_id="<GUI ID>", frames=[1, 12, 24, 36], camera="shotCam")
-maya_capture_viewport(session_id="<GUI ID>", output_path="D:/captures/pose.png", return_image=False)
+maya_capture_viewport(session_id="<ID>", target=["|Hero_GRP|Hair_GRP"], isolate=True, views=["front"])
+maya_capture_viewport(session_id="<ID>", frames=[1, 12, 24, 36], camera="shotCam")
+maya_capture_viewport(session_id="<ID>", output_path="D:/captures/pose.png", return_image=False)
 ```
 
-仅支持 GUI。默认生成压缩 **JPEG**（质量 85，临时目录唯一 `.jpg`），传入 `.png` 后缀的 `output_path` 时生成无损 **PNG**，不支持其他后缀（会在调用 Maya 前直接拒绝）。默认同时返回元数据与内联 MCP 图片（`return_image=True`；若仅需落盘可显式传 `return_image=False`）。在支持 MCP Apps 的客户端中，`ui://maya-agent/viewport` 资源会在对话内直接渲染纯图卡片，附带右上角悬浮 **Refresh**（复用 `maya_capture_viewport` 重拍，无额外工具、零模型 Token 增量）与点击放大查看大图；不支持 MCP Apps 的客户端会忽略 `_meta`，无感降级为标准文本 + 图片返回。
+单图和拼图统一用 Viewport 2.0 的 `cmds.ogsRender()` 渲染当前内存场景（`capture_method="ogs_vp2"`）。**这不是屏幕截图**，不会复刻面板里的网格、HUD、选择高亮或 Isolate Select。GUI 和 Headless 都无需先保存场景，都需要可用的 VP2 图形设备和上下文。渲染失败时直接报错，不改读面板、不启动 GUI，也不换会话重试。
 
-- **当前视口快照**（未传 `views`、`frames`、`target`、`distance`、`shading`）：通过 OpenMaya API（`M3dView.getM3dViewFromModelPanel` + `readColorBuffer` + `MImage`，不调用 `cmds.playblast`）所见即所得截取主面板，超过 `width × height`（默认 `1280 × 720`）时等比缩小，更小时不强行放大。
-- **托管构图与多格拼图**（传入 `views`、`frames`、`target`、`distance`、`shading` 任意一项）：优先使用 Viewport 2.0 离屏硬件渲染（`ogsRender`，固定规整画幅、不闪烁用户主视口、不受窄面板比例锁死），离屏不可用时自动回退至 `M3dView` 居中裁剪。全程暂停撤销记录并保护场景 `modified` 标志，拍完后无痕复原临时相机、着色与时间轴。
-  - `views`：1–6 个预设视角名（`front`、`back`、`left`、`right`、`top`、`bottom`、`three_quarter`、`front_right`、`front_left`、`back_right`、`back_left`，自动适配当前场景 `up_axis`）或 Maya 世界坐标 `[x, y, z]` 方向向量；与 `camera` 互斥。
-  - `frames`：2–12 个帧号，生成同视角动画时间条（与 `frame` 以及多项 `views` 互斥）。
-  - `target`：可选节点/组名数组，用于局部特写框选（默认框选场景全部可见几何体）。`distance`：可选正数视距（按场景线性单位，默认自动 fit）。
-  - `shading`：`"smooth"`、`"wireframe"`、`"wireframe_on_shaded"` 或 `"xray"`。
-  - `width` / `height` 始终限制最终输出**整张画布**的最大边界；多格拼图使用 Maya 内置 Qt 合成并在每格左上角叠加极简半透明角标（返回 `grid`、`tiles`），同时附带目标空间摘要（`framed_count`、`bbox`、`size`、`center`）。
+- `camera`：唯一的相机 transform 或 shape 名，可用完整 DAG 路径。不传 `camera` 或 `views` 时，GUI 读取活动面板机位，不切换视角或焦点；Headless 用临时 `three_quarter` 相机自动框选可见几何体。
+- `views`：1–6 个预设视角名（`front`、`back`、`left`、`right`、`top`、`bottom`、`three_quarter`、`front_right`、`front_left`、`back_right`、`back_left`，自动适配 `up_axis`）或世界坐标 `[x, y, z]` 观察方向；与 `camera` 互斥。
+- `frame`：单帧，默认当前时间。`frames`：按请求顺序拼接 2–12 帧，支持小数帧，不能同时传 `frame` 或多个 `views`。
+- `target`：对指定节点或组构图，默认保留其他对象。`distance`：正数视距，按场景线性单位计算，默认自动适配。传入任意一项时，临时相机沿指定视角或原机位方向构图。多帧按首帧包围盒构图，不跟随物体移动。返回 `framed_count`，有有效包围盒时附带 `bbox`、`size`、`center`。
+- `isolate=True`（默认 `False`）：必须传入非空 `target`，使用无歧义的 DAG 节点名或路径。只绘制目标分支中可见的网格和 NURBS 曲面，排除中间形状。指定某个实例时使用完整路径。返回 `isolate: true`；`framed_count` 是首帧按可见 Shape 路径去重后的数量。不接受组件、通配符或不含支持几何体的目标。
+- `shading`：`"smooth"`（默认）、`"wireframe"`、`"wireframe_on_shaded"` 或 `"xray"`。
+- `width` / `height`：单图的原生渲染尺寸（默认 `1280 × 720`），拼图则限制**整张画布**的最大尺寸。返回实际尺寸；多格时附带 `grid`、`tiles` 和按顺序排列的 `frames` 或 `views`。拼图元数据与请求不符时客户端报 `invalid_response`，不返回内联图片；此时 Bridge 可能已写入文件。
 
-所有截图均在私有临时目录中校验图像字节完整性与实际尺寸，恢复全部 Maya 状态后才原子替换目标文件。失败时绝不覆盖或复用旧图。
+默认生成 **JPEG**（质量 85，临时目录唯一 `.jpg`）。`output_path` 以 `.png` 结尾时生成无损 **PNG**；仅接受 `.jpg`、`.jpeg` 和 `.png`。默认 `return_image=True`，同时返回元数据和内联图片；传 `False` 仍会写文件，但只返回元数据。支持 MCP Apps 的客户端可放大图片，或用 **Refresh** 重拍，重拍不会复用显式输出路径。
+
+渲染期间暂停撤销记录但不清空历史，使用私有临时目录，逐格检查机位、时间和尺寸。只有状态恢复和图像校验都成功后，才原子替换目标文件。若恢复失败，错误会指出失败步骤，请先检查会话状态再重试。
+
+**绘制隔离不等于 Ctrl+1。** 每次先切到目标帧，再解析当帧可见对象，只在这一次绘制期间启用临时 VP2 过滤器。不切换面板孤立，不选中目标，也不改对象的可见性。场景灯光和绑定依赖仍然生效。若某帧没有可见目标或 VP2 未应用过滤器，整次请求报错，不回退到全场图。
+
+**求值限制**：切帧会暂时移动共享时间轴。请先停止播放。若可见面板开启了隔离显示且不可见对象求值器可能跳过面板外的动画，工具会拒绝出图，不替你解除隔离或更改求值设置。工具不主动清空 Cached Playback，但切帧、绑定、引用和插件回调仍可能影响求值或场景，不保证任意场景完全只读。
 
 日志和截图可能含场景信息。请按需清理系统临时目录 `maya-agent/` 下的相关文件。
 

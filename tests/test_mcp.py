@@ -6,7 +6,7 @@ import sys
 from urllib.error import HTTPError
 
 import mcp_server
-from maya_agent import client, config, viewport
+from maya_agent import __version__, client, config, viewport
 from maya_agent.client import request as raw_request
 from tests.support import OfflineCase, ROOT
 
@@ -49,7 +49,7 @@ class Stdio(OfflineCase):
         answers = [json.loads(line) for line in lines]
         self.assertEqual([reply["id"] for reply in answers], list(range(1, 11)))
         self.assertEqual(answers[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], "2.1.0")
+        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], __version__)
         self.assertIn("resources", answers[0]["result"]["capabilities"])
         self.assertLess(len(answers[0]["result"]["instructions"].encode()), 900)
         self.assertIn("module", answers[0]["result"]["instructions"])
@@ -72,6 +72,8 @@ class Stdio(OfflineCase):
         self.assertEqual(cap_props["height"]["minimum"], 1)
         self.assertEqual(cap_props["session_id"]["minLength"], 1)
         self.assertTrue(cap_props["return_image"]["default"])
+        self.assertEqual(cap_props["isolate"]["type"], "boolean")
+        self.assertIs(cap_props["isolate"]["default"], False)
         self.assertIn("anyOf", cap_props["views"]["items"])
         self.assertEqual(cap_props["frames"]["minItems"], 2)
         self.assertEqual(cap_props["shading"]["enum"], ["smooth", "wireframe", "wireframe_on_shaded", "xray"])
@@ -100,6 +102,10 @@ class Stdio(OfflineCase):
                           ("maya_capture_viewport", {"frames": [1, 2], "frame": 1}),
                           ("maya_capture_viewport", {"frames": [1, 2], "views": ["front", "back"]}),
                           ("maya_capture_viewport", {"target": []}),
+                          ("maya_capture_viewport", {"isolate": True}),
+                          ("maya_capture_viewport", {"isolate": 1, "target": ["Body"]}),
+                          ("maya_capture_viewport", {"isolate": True, "target": ["hero:*"]}),
+                          ("maya_capture_viewport", {"isolate": True, "target": ["Body.f[4]"]}),
                           ("maya_capture_viewport", {"distance": 0}),
                           ("maya_capture_viewport", {"shading": "rendered"}),
                           ("maya_session", {"action": "list", "session_id": ""}),
@@ -125,6 +131,7 @@ class Stdio(OfflineCase):
         html = content["text"]
         self.assertEqual(content["mimeType"], "text/html;profile=mcp-app")
         self.assertIn("ui/initialize", html)
+        self.assertIn('name: "maya-agent-viewport", version: "%s"' % __version__, html)
         self.assertIn("maya_capture_viewport", html)
         self.assertIn("com.google.antigravity/toggle-aux-pane", html)
         self.assertNotIn("http://", html)
@@ -156,6 +163,7 @@ class Stdio(OfflineCase):
         results = [json.loads(json.loads(line)["result"]["content"][0]["text"])
                    for line in output.getvalue().splitlines()]
         self.assertEqual(results[0]["sessions"][0]["session_id"], sid)
+        self.assertEqual(results[0]["sessions"][0]["bridge_version"], __version__)
         self.assertEqual(results[1], {"ok": True, "stdout": "OK", "session_id": sid})
         self.assertEqual(results[2]["path"], str(image))
         self.assertEqual(results[3]["status"], "accepted")

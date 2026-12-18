@@ -1,4 +1,4 @@
-"""In-Maya viewport screenshot capture via OpenMaya M3dView and VP2 ogsRender.
+"""Offscreen VP2 previews of the in-memory scene via Maya's ogsRender.
 
 Standard library only at import; ``maya.*`` and Qt modules are imported lazily
 inside capture functions so the package imports cleanly outside Maya.
@@ -14,10 +14,11 @@ import struct
 import tempfile
 import uuid
 import zlib
-from contextlib import ExitStack
+from contextlib import contextmanager, nullcontext
+from importlib import import_module
 from pathlib import Path
 
-from . import config
+from . import config, protocol
 
 _JPEG_QUALITY = 85
 _SOF_MARKERS = frozenset((
@@ -58,12 +59,12 @@ _H_APERTURE_INCH = 1.41732  # 36mm full-frame horizontal film gate
 _FIT_MARGIN = 1.04
 
 
-def _capture_format(path: Path) -> tuple[str, str, str]:
+def _capture_format(path: Path) -> tuple[str, str]:
     ext = path.suffix.lower()
     if ext == ".png":
-        return "png", "png", "png"
+        return "png", "png"
     if ext in (".jpg", ".jpeg"):
-        return "jpeg", "jpg", "jpg"
+        return "jpeg", "jpg"
     raise ValueError("unsupported capture format %r (use .jpg, .jpeg, or .png)" % path.suffix)
 
 
@@ -164,37 +165,30 @@ def _qt_modules():
     return QtCore, QtGui
 
 
-def _compress_jpeg(source: Path, dest: Path, quality: int = _JPEG_QUALITY) -> Path:
-    """Re-encode JPEG at target quality using Maya's bundled Qt when available."""
-    try:
-        _, QtGui = _qt_modules()
-        qimg = QtGui.QImage(str(source))
-        if qimg.isNull():
-            return source
-        if qimg.save(str(dest), "JPG", quality) and dest.is_file():
-            if _jpeg_size(dest) == _jpeg_size(source) and dest.stat().st_size < source.stat().st_size:
-                return dest
-    except Exception:
-        pass
-    return source
+def _panel_camera(cmds) -> str:
+    panel = cmds.getPanel(withFocus=True)
+    if not panel or cmds.getPanel(typeOf=panel) != "modelPanel":
+        panel = next((p for p in cmds.getPanel(type="modelPanel") or []
+                      if cmds.modelEditor(p, query=True, activeView=True)), None)
+    if not panel:
+        raise RuntimeError("No active model panel; specify camera or views")
+    return cmds.modelPanel(panel, query=True, camera=True)
 
 
-def _camera_key(cmds, name) -> str:
-    if not name:
-        return ""
-    text = str(name)
-    try:
-        long_names = cmds.ls(text, long=True)
-        if isinstance(long_names, (list, tuple)) and len(long_names) == 1 and isinstance(long_names[0], str):
-            node = long_names[0]
-            if cmds.nodeType(node) == "camera":
-                parents = cmds.listRelatives(node, parent=True, fullPath=True)
-                if isinstance(parents, (list, tuple)) and parents and isinstance(parents[0], str):
-                    return parents[0]
-            return node
-    except Exception:
-        pass
-    return text
+def _camera_shape(cmds, name: str) -> str:
+    # ogsRender can silently use the first available camera for an invalid name.
+    if not name or any(c in name for c in ".*?[]"):
+        raise ValueError("Expected a literal camera name or DAG path, got %r" % name)
+    matches = cmds.ls(name, long=True) or []
+    if len(matches) != 1:
+        raise ValueError("Camera not found or ambiguous: %r" % name)
+    node = matches[0]
+    if cmds.nodeType(node) == "camera":
+        return node
+    shapes = cmds.listRelatives(node, shapes=True, type="camera", noIntermediate=True, fullPath=True) or []
+    if len(shapes) != 1:
+        raise ValueError("Expected one camera shape under %r" % name)
+    return shapes[0]
 
 
 def _normalize(vec: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -216,23 +210,6 @@ def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def _fmt_num(val: float) -> str:
-    rounded = round(float(val), 2)
-    if abs(rounded - round(rounded)) < 1e-6:
-        return str(int(round(rounded)))
-    return ("%g" % rounded)
-
-
-def _view_label(spec) -> str:
-    if isinstance(spec, str):
-        return spec
-    return "[%s,%s,%s]" % (_fmt_num(spec[0]), _fmt_num(spec[1]), _fmt_num(spec[2]))
-
-
-def _frame_label(frame: float) -> str:
-    return "f" + _fmt_num(frame)
-
-
 def _view_direction(spec, up_axis: str) -> tuple[float, float, float]:
     if isinstance(spec, str):
         table = _PRESET_DIRS_Z_UP if up_axis == "z" else _PRESET_DIRS_Y_UP
@@ -244,17 +221,10 @@ def _grid_layout(count: int, max_w: int, max_h: int) -> tuple[int, int, int, int
     """Return ``(cols, rows, tile_w, tile_h, gap)`` fitting strictly inside ``max_w x max_h``."""
     if count <= 1:
         return 1, 1, max_w, max_h, 0
-    if count <= 3:
-        cols, rows = count, 1
-    elif count == 4:
-        cols, rows = 2, 2
-    elif count <= 6:
-        cols, rows = 3, 2
-    elif count <= 9:
-        cols, rows = 3, 3
-    else:
-        cols, rows = 4, 3
+    cols, rows = protocol.capture_grid(count)
 
+    if max_w < cols or max_h < rows:
+        raise ValueError("width and height are too small for a %dx%d grid" % (cols, rows))
     gap = 2 if min(max_w, max_h) >= 64 else 0
     tile_w = max(1, (max_w - (cols - 1) * gap) // cols)
     tile_h = max(1, (max_h - (rows - 1) * gap) // rows)
@@ -324,17 +294,17 @@ def _camera_matrix(center: tuple[float, float, float], direction: tuple[float, f
     ]
 
 
-def _resolve_target_bounds(cmds, target: list[str] | None) -> dict:
-    """Resolve framed transforms and exact world bounding box."""
-    if target is not None:
+def _resolve_target_bounds(cmds, target: list[str] | None, shapes=None) -> dict:
+    """Frame resolved instance paths for isolation, otherwise keep normal target semantics."""
+    if shapes is not None:
+        nodes = list(shapes)
+    elif target is not None:
         nodes = []
         for name in target:
             matches = cmds.ls(name, long=True) or []
             if not matches:
                 raise ValueError("target node not found: %r" % name)
             nodes.extend(matches)
-        nodes = list(dict.fromkeys(nodes))
-        framed_count = len(nodes)
     else:
         shapes = cmds.ls(type=("mesh", "nurbsSurface", "subdiv"), visible=True,
                          long=True, noIntermediate=True) or []
@@ -349,9 +319,9 @@ def _resolve_target_bounds(cmds, target: list[str] | None) -> dict:
             parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
             if parents:
                 nodes.append(parents[0])
-        nodes = list(dict.fromkeys(nodes))
-        framed_count = len(nodes)
 
+    nodes = list(dict.fromkeys(nodes))
+    framed_count = len(nodes)
     if not nodes:
         return {"framed_count": 0, "bbox": None, "size": [0.0, 0.0, 0.0], "center": [0.0, 0.0, 0.0], "radius": 3.0}
 
@@ -374,49 +344,22 @@ def _resolve_target_bounds(cmds, target: list[str] | None) -> dict:
     }
 
 
-def _camera_direction(cmds, cam_name: str | None, up_axis: str) -> tuple[float, float, float]:
-    """Read an existing camera's eye-facing (+Z) direction without moving it."""
-    if cam_name:
-        try:
-            key = _camera_key(cmds, cam_name)
-            mat = cmds.xform(key, query=True, worldSpace=True, matrix=True)
-            if isinstance(mat, (list, tuple)) and len(mat) == 16:
-                return _normalize((float(mat[8]), float(mat[9]), float(mat[10])))
-        except Exception:
-            pass
-    return _view_direction("three_quarter", up_axis)
+def _camera_direction(cmds, shape: str) -> tuple[float, float, float]:
+    """Use the camera's direction at the first requested frame, not the original time."""
+    transform = shape.rsplit("|", 1)[0]
+    mat = cmds.xform(transform, query=True, worldSpace=True, matrix=True)
+    return _normalize((float(mat[8]), float(mat[9]), float(mat[10])))
 
 
-def _crop_to_tile(qimg, tile_w: int, tile_h: int):
-    """Center-crop and scale a QImage to exact ``tile_w x tile_h`` without stretching."""
-    QtCore, _ = _qt_modules()
-    sw, sh = qimg.width(), qimg.height()
-    if sw <= 0 or sh <= 0:
-        raise ValueError("empty captured image")
-    target_aspect = tile_w / float(tile_h)
-    src_aspect = sw / float(sh)
-    if src_aspect > target_aspect + 1e-4:
-        crop_w = max(1, int(round(sh * target_aspect)))
-        x0 = (sw - crop_w) // 2
-        cropped = qimg.copy(x0, 0, crop_w, sh)
-    elif src_aspect < target_aspect - 1e-4:
-        crop_h = max(1, int(round(sw / target_aspect)))
-        y0 = (sh - crop_h) // 2
-        cropped = qimg.copy(0, y0, sw, crop_h)
-    else:
-        cropped = qimg
-    if cropped.width() == tile_w and cropped.height() == tile_h:
-        return cropped
-    return cropped.scaled(tile_w, tile_h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
-
-
-def _compose_tiles(tile_images, labels, cols: int, rows: int, tile_w: int, tile_h: int,
+def _compose_tiles(paths, labels, cols: int, rows: int, tile_w: int, tile_h: int,
                    gap: int, bg_rgb: tuple[int, int, int], dest: Path, fmt: str) -> tuple[int, int]:
-    """Composite one or more tile QImages into a single contact sheet with corner labels."""
+    """Decode one tile at a time, after leaving the Maya state guard."""
     QtCore, QtGui = _qt_modules()
     canvas_w = cols * tile_w + (cols - 1) * gap
     canvas_h = rows * tile_h + (rows - 1) * gap
     canvas = QtGui.QImage(canvas_w, canvas_h, QtGui.QImage.Format_RGB32)
+    if canvas.isNull():
+        raise RuntimeError("Could not allocate %dx%d capture canvas" % (canvas_w, canvas_h))
     canvas.fill(QtGui.QColor(28, 28, 28))
 
     painter = QtGui.QPainter(canvas)
@@ -424,7 +367,7 @@ def _compose_tiles(tile_images, labels, cols: int, rows: int, tile_w: int, tile_
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
         bg_color = QtGui.QColor(*bg_rgb)
-        has_gui = QtGui.QGuiApplication.instance() is not None
+        has_gui = isinstance(QtGui.QGuiApplication.instance(), QtGui.QGuiApplication)
         font = None
         if has_gui:
             font = QtGui.QFont()
@@ -432,14 +375,16 @@ def _compose_tiles(tile_images, labels, cols: int, rows: int, tile_w: int, tile_
             font.setBold(True)
             painter.setFont(font)
 
-        for idx, (tile, label) in enumerate(zip(tile_images, labels)):
+        for idx, path in enumerate(paths):
+            tile = QtGui.QImage(str(path))
+            if tile.isNull() or (tile.width(), tile.height()) != (tile_w, tile_h):
+                raise RuntimeError("Failed to decode ogsRender tile %d" % (idx + 1))
+            label = labels[idx]
             col = idx % cols
             row = idx // cols
             x = col * (tile_w + gap)
             y = row * (tile_h + gap)
             painter.fillRect(x, y, tile_w, tile_h, bg_color)
-            if tile.width() != tile_w or tile.height() != tile_h:
-                tile = _crop_to_tile(tile, tile_w, tile_h)
             painter.drawImage(x, y, tile)
             if label and has_gui and tile_w >= 80 and tile_h >= 60:
                 fm = QtGui.QFontMetrics(font)
@@ -459,75 +404,181 @@ def _compose_tiles(tile_images, labels, cols: int, rows: int, tile_w: int, tile_
         ok = canvas.save(str(dest), "PNG")
     else:
         ok = canvas.save(str(dest), "JPG", _JPEG_QUALITY)
-    if not ok or not dest.is_file():
+    if not ok or not dest.is_file() or _image_size(dest, fmt) != (canvas_w, canvas_h):
         raise RuntimeError("failed to save composed capture image")
-    return _image_size(dest, fmt)
+    return canvas_w, canvas_h
 
 
-def _render_active_m3dview(cmds, panel, frame, expected_camera, width, height, fmt, maya_fmt, ext, directory):
-    import maya.OpenMaya as om1
-    import maya.OpenMayaUI as omui
-
-    panels = cmds.getPanel(type="modelPanel")
-    if isinstance(panels, (list, tuple)) and panel not in panels:
-        raise RuntimeError("target model panel %r disappeared" % panel)
-
-    actual_frame = float(cmds.currentTime(query=True))
-    if abs(actual_frame - frame) > 1e-4:
-        raise RuntimeError("frame mismatch (expected %s, got %s)" % (frame, actual_frame))
-    actual_camera = cmds.modelPanel(panel, query=True, camera=True)
-    if expected_camera and _camera_key(cmds, actual_camera) != _camera_key(cmds, expected_camera):
-        raise RuntimeError("camera mismatch (expected %s, got %s)" % (expected_camera, actual_camera))
-
-    view = omui.M3dView()
-    if hasattr(omui.M3dView, "getM3dViewFromModelPanel"):
-        omui.M3dView.getM3dViewFromModelPanel(panel, view)
-    else:
-        view = omui.M3dView.active3dView()
-    view.refresh(False, True)
-
-    img = om1.MImage()
-    view.readColorBuffer(img, True)
-    port_w = view.portWidth()
-    port_h = view.portHeight()
-    if (isinstance(port_w, int) and isinstance(port_h, int)
-            and port_w > 0 and port_h > 0 and (port_w > width or port_h > height)):
-        img.resize(width, height, True)
-
-    path = directory / ("view." + ext)
-    img.writeToFile(path.as_posix(), maya_fmt)
-    dims = _image_size(path, fmt)
-    if fmt == "jpeg":
-        path = _compress_jpeg(path, directory / "view_q85.jpg", _JPEG_QUALITY)
-        dims = _image_size(path, fmt)
-    return path, dims, "m3dview", actual_camera, actual_frame
+def _check_evaluation(cmds):
+    if cmds.play(query=True, state=True):
+        raise RuntimeError("Stop playback before rendering a preview")
+    # Panel isolation can prune animation even for a different offscreen camera.
+    # Toggling the evaluator to work around this can invalidate Cached Playback.
+    models = set(cmds.getPanel(type="modelPanel") or [])
+    if (any(p in models and cmds.isolateSelect(p, query=True, state=True)
+            for p in cmds.getPanel(visiblePanels=True) or [])
+            and cmds.evaluationManager(query=True, mode=True)[0] != "off"
+            and cmds.evaluator(name="invisibility", query=True, enable=True)):
+        raise RuntimeError("Isolate Select (Ctrl+1) can leave offscreen poses stale; "
+                           "preview refused without changing playback or evaluation settings")
 
 
-def _save_attr(cmds, restore: ExitStack, node: str, attr: str):
-    plug = "%s.%s" % (node, attr)
-    if not cmds.objExists(node) or not cmds.attributeQuery(attr, node=node, exists=True):
+def _check_frame(cmds, expected):
+    actual = float(cmds.currentTime(query=True))
+    if not math.isclose(actual, expected, rel_tol=0, abs_tol=1e-4):
+        raise RuntimeError("frame mismatch (expected %s, got %s)" % (expected, actual))
+
+
+def _set_frame(cmds, frame):
+    if float(cmds.currentTime(query=True)) != frame:
+        cmds.currentTime(frame, update=True)
+        _check_frame(cmds, frame)
+
+
+_RENDER_SETTINGS = (
+    "defaultRenderGlobals.imageFilePrefix", "defaultRenderGlobals.imageFormat",
+    "defaultRenderGlobals.currentRenderer",
+    "hardwareRenderingGlobals.lightingMode", "hardwareRenderingGlobals.renderMode",
+    "hardwareRenderingGlobals.xrayMode", "hardwareRenderingGlobals.xrayJointDisplay",
+    "hardwareRenderingGlobals.ssaoEnable", "hardwareRenderingGlobals.multiSampleEnable",
+    # First use of VP2 can write these even when no flag requests a change.
+    "hardwareRenderingGlobals.textureAutoMaxResolution", "hardwareRenderingGlobals.multiSampleCount",
+    "hardwareRenderingGlobals.floatingPointRTFormat", "hardwareRenderingGlobals.renderOverrideName",
+)
+
+
+def _set_setting(cmds, plug, value):
+    current = cmds.getAttr(plug)
+    if current == value:
         return
-    old = cmds.getAttr(plug)
-    atype = cmds.getAttr(plug, type=True)
-    if atype == "string":
-        restore.callback(cmds.setAttr, plug, "" if old is None else str(old), type="string")
+    if plug == "hardwareRenderingGlobals.renderOverrideName" and current:
+        raise RuntimeError("Refusing to overwrite an unexpected VP2 render override: %s" % current)
+    if cmds.connectionInfo(plug, isDestination=True) or cmds.getAttr(plug, lock=True):
+        raise RuntimeError("Cannot change locked or driven render setting: " + plug)
+    if value is None:
+        # A fresh scene has an unset imageFilePrefix. setAttr("") leaves a
+        # different value, and setAttr(None) fails on Maya 2023/2024.
+        om = import_module("maya.api.OpenMaya")
+        om.MSelectionList().add(plug).getPlug(0).setMObject(om.MObject.kNullObj)
+    elif isinstance(value, str):
+        cmds.setAttr(plug, value, type="string")
     else:
-        restore.callback(cmds.setAttr, plug, old)
+        cmds.setAttr(plug, value)
+    if cmds.getAttr(plug) != value:
+        raise RuntimeError("Maya did not apply %s = %r" % (plug, value))
 
 
-def _setup_orbit_camera(cmds, restore: ExitStack, aspect: float) -> tuple[str, str]:
-    cam_tr, cam_sh = cmds.camera(name="_maya_mcp_cap_cam")
+def _undo_history(cmds):
+    return (cmds.undoInfo(query=True), cmds.undoInfo(query=True, undoName=True),
+            cmds.undoInfo(query=True, redoName=True))
 
-    def cleanup_cam():
+
+def _set_undo(cmds, enabled):
+    if bool(cmds.undoInfo(query=True, state=True)) != enabled:
+        cmds.undoInfo(stateWithoutFlush=enabled)
+        if bool(cmds.undoInfo(query=True, state=True)) != enabled:
+            raise RuntimeError("Maya did not restore undo recording to %s" % enabled)
+
+
+def _restore_modified(cmds, dirty):
+    if cmds.file(query=True, modified=True) == dirty:
+        return
+    # Do not mark unrelated edits from evaluation or render callbacks as saved.
+    if not dirty:
+        owners = {plug.partition(".")[0] for plug in _RENDER_SETTINGS} | {"time1"}
+        unexpected = set(cmds.dgmodified() or []) - owners
+        if unexpected:
+            raise RuntimeError("Unexpected scene edits: %s; leaving scene modified" % sorted(unexpected)[:5])
+    cmds.file(modified=dirty)
+    if cmds.file(query=True, modified=True) != dirty:
+        raise RuntimeError("Could not restore the scene modified flag")
+
+
+@contextmanager
+def _capture_state(cmds, old_time, orbit):
+    """Suspend recording once per request. Always attempt every restore before publishing."""
+    dirty = cmds.file(query=True, modified=True)
+    scene = cmds.file(query=True, sceneName=True)
+    layer = cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True)
+    if not dirty and cmds.dgmodified():
+        raise RuntimeError("Cannot safely restore a clean scene with residual modified nodes")
+    settings = {plug: cmds.getAttr(plug) for plug in _RENDER_SETTINGS}
+    if settings["hardwareRenderingGlobals.renderOverrideName"]:
+        raise RuntimeError("Cannot preview with an existing VP2 render override")
+    undo = bool(cmds.undoInfo(query=True, state=True))
+    history = _undo_history(cmds) if undo else None
+    selection = cmds.ls(selection=True, long=True) or []
+    cam_tr = None
+    failures = []
+    error = None
+
+    def restore(label, fn, *args):
+        try:
+            fn(*args)
+        except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            failures.append("%s: %s" % (label, exc))
+
+    def remove_camera():
+        cmds.delete(cam_tr)
         if cmds.objExists(cam_tr):
-            cmds.delete(cam_tr)
+            raise RuntimeError("temporary camera still exists")
 
-    restore.callback(cleanup_cam)
+    def restore_selection():
+        if (cmds.ls(selection=True, long=True) or []) != selection:
+            if selection:
+                cmds.select(selection, replace=True, noExpand=True)
+            else:
+                cmds.select(clear=True)
+            if (cmds.ls(selection=True, long=True) or []) != selection:
+                raise RuntimeError("selection mismatch")
+
+    def restore_undo():
+        _set_undo(cmds, undo)
+        if undo and _undo_history(cmds) != history:
+            raise RuntimeError("Undo/Redo history changed")
+
+    def verify_scene():
+        if cmds.file(query=True, sceneName=True) != scene:
+            raise RuntimeError("Scene changed during capture")
+        if cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True) != layer:
+            raise RuntimeError("Render layer changed during capture")
+        _check_frame(cmds, old_time)
+        if not failures:
+            _restore_modified(cmds, dirty)
+
+    try:
+        _set_undo(cmds, False)
+        if orbit:
+            cam_tr = cmds.createNode("transform", name=":_maya_mcp_cap_" + uuid.uuid4().hex, skipSelect=True)
+        yield cam_tr, layer
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if cam_tr:
+            restore(cam_tr, remove_camera)
+        restore("time", _set_frame, cmds, old_time)
+        for plug, value in settings.items():
+            restore(plug, _set_setting, cmds, plug, value)
+        restore("selection", restore_selection)
+        restore("undo", restore_undo)
+        restore("scene", verify_scene)
+        if failures:
+            detail = "Capture restore failed: " + "; ".join(failures)
+            if error is not None:
+                detail += "; original error: %s" % error
+            raise RuntimeError(detail) from error
+
+
+def _setup_orbit_camera(cmds, cam_tr, aspect: float) -> str:
+    cmds.createNode("camera", parent=cam_tr, name=":" + cam_tr.lstrip(":") + "Shape", skipSelect=True)
+    cam_sh = _camera_shape(cmds, cam_tr)
+    cmds.setAttr(cam_sh + ".renderable", False)
     cmds.setAttr(cam_sh + ".focalLength", _FOCAL_LENGTH_MM)
     cmds.setAttr(cam_sh + ".horizontalFilmAperture", _H_APERTURE_INCH)
     cmds.setAttr(cam_sh + ".verticalFilmAperture", _H_APERTURE_INCH / max(aspect, 1e-4))
     cmds.setAttr(cam_sh + ".filmFit", 1)  # Horizontal
-    return cam_tr, cam_sh
+    return cam_sh
 
 
 def _aim_orbit_camera(cmds, cam_tr: str, cam_sh: str, bounds: dict, direction,
@@ -545,239 +596,95 @@ def _aim_orbit_camera(cmds, cam_tr: str, cam_sh: str, bounds: dict, direction,
     cmds.xform(cam_tr, matrix=mat, worldSpace=True)
 
 
-def _render_ogs_tiles(cmds, jobs, *, cam_tr, cam_sh, named_camera, bounds, distance,
-                      up_axis, shading, tile_w, tile_h):
-    """Render tiles offscreen via Viewport 2.0 ogsRender without flashing the user's panel."""
-    _, QtGui = _qt_modules()
-    aspect = tile_w / float(tile_h)
-    images = []
-    with ExitStack() as ogs_restore:
-        _save_attr(cmds, ogs_restore, "defaultRenderGlobals", "currentRenderer")
-        _save_attr(cmds, ogs_restore, "defaultRenderGlobals", "imageFormat")
-        for attr in ("lightingMode", "renderMode", "xrayMode", "xrayJointDisplay",
-                     "ssaoEnable", "multiSampleEnable"):
-            _save_attr(cmds, ogs_restore, "hardwareRenderingGlobals", attr)
-
-        cmds.setAttr("defaultRenderGlobals.currentRenderer", "mayaHardware2", type="string")
-        cmds.setAttr("defaultRenderGlobals.imageFormat", 32)  # PNG with alpha
-        has_lights = bool(cmds.ls(type="light", visible=True))
-        cmds.setAttr("hardwareRenderingGlobals.lightingMode", 1 if has_lights else 0)
-
-        if shading == "wireframe":
-            cmds.setAttr("hardwareRenderingGlobals.renderMode", 0)
-            cmds.setAttr("hardwareRenderingGlobals.xrayMode", False)
-            cmds.setAttr("hardwareRenderingGlobals.xrayJointDisplay", False)
-        elif shading == "wireframe_on_shaded":
-            cmds.setAttr("hardwareRenderingGlobals.renderMode", 2)
-            cmds.setAttr("hardwareRenderingGlobals.xrayMode", False)
-            cmds.setAttr("hardwareRenderingGlobals.xrayJointDisplay", False)
-            cmds.setAttr("hardwareRenderingGlobals.ssaoEnable", True)
-            cmds.setAttr("hardwareRenderingGlobals.multiSampleEnable", True)
-        elif shading == "xray":
-            cmds.setAttr("hardwareRenderingGlobals.renderMode", 1)
-            cmds.setAttr("hardwareRenderingGlobals.xrayMode", True)
-            cmds.setAttr("hardwareRenderingGlobals.xrayJointDisplay", True)
-        else:  # smooth / default: renderMode=1 (Shaded) renders all meshes even without UVs
-            cmds.setAttr("hardwareRenderingGlobals.renderMode", 1)
-            cmds.setAttr("hardwareRenderingGlobals.xrayMode", False)
-            cmds.setAttr("hardwareRenderingGlobals.xrayJointDisplay", False)
-            cmds.setAttr("hardwareRenderingGlobals.ssaoEnable", True)
-            cmds.setAttr("hardwareRenderingGlobals.multiSampleEnable", True)
-
-        for _, direction, job_frame in jobs:
-            if abs(float(cmds.currentTime(query=True)) - job_frame) > 1e-4:
-                cmds.currentTime(job_frame)
-            if cam_tr is not None:
-                _aim_orbit_camera(cmds, cam_tr, cam_sh, bounds, direction, distance, up_axis, aspect)
-                render_cam = cam_tr
-            else:
-                render_cam = named_camera
-
-            out = cmds.ogsRender(noRenderView=True, camera=render_cam,
-                                 width=tile_w, height=tile_h, currentFrame=True)
-            if not isinstance(out, str) or not out or not os.path.isfile(out):
-                raise RuntimeError("ogsRender produced no image file")
-            try:
-                _png_size(Path(out))
-                qimg = QtGui.QImage(out)
-                if qimg.isNull():
-                    raise RuntimeError("failed to decode ogsRender image")
-                images.append(qimg.copy())
-            finally:
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
-    return images
-
-
-def _render_m3dview_fallback_tiles(cmds, panel, focus, old_camera, jobs, *, cam_tr, cam_sh,
-                                   named_camera, bounds, distance, up_axis, shading,
-                                   tile_w, tile_h, tmp_dir: Path):
-    """Fallback multi-tile capture via M3dView + center crop if offscreen VP2 fails."""
-    import maya.OpenMaya as om1
-    import maya.OpenMayaUI as omui
-
-    _, QtGui = _qt_modules()
-    aspect = tile_w / float(tile_h)
-    images = []
-    with ExitStack() as fb_restore:
-        if focus and panel != focus:
-            fb_restore.callback(cmds.setFocus, focus)
-        fb_restore.callback(lambda: cmds.lookThru(panel, old_camera))
-        if shading is not None:
-            old_da = cmds.modelEditor(panel, query=True, displayAppearance=True)
-            old_wos = cmds.modelEditor(panel, query=True, wireframeOnShaded=True)
-            old_xr = cmds.modelEditor(panel, query=True, xray=True)
-            old_jxr = cmds.modelEditor(panel, query=True, jointXray=True)
-            fb_restore.callback(cmds.modelEditor, panel, edit=True,
-                                displayAppearance=old_da, wireframeOnShaded=old_wos,
-                                xray=old_xr, jointXray=old_jxr)
-            if shading == "wireframe":
-                cmds.modelEditor(panel, edit=True, displayAppearance="wireframe",
-                                 wireframeOnShaded=False, xray=False, jointXray=False)
-            elif shading == "wireframe_on_shaded":
-                cmds.modelEditor(panel, edit=True, displayAppearance="smoothShaded",
-                                 wireframeOnShaded=True, xray=False, jointXray=False)
-            elif shading == "xray":
-                cmds.modelEditor(panel, edit=True, displayAppearance="smoothShaded",
-                                 wireframeOnShaded=False, xray=True, jointXray=True)
-            else:
-                cmds.modelEditor(panel, edit=True, displayAppearance="smoothShaded",
-                                 wireframeOnShaded=False, xray=False, jointXray=False)
-
-        if panel != focus:
-            cmds.setFocus(panel)
-        for idx, (_, direction, job_frame) in enumerate(jobs):
-            if abs(float(cmds.currentTime(query=True)) - job_frame) > 1e-4:
-                cmds.currentTime(job_frame)
-            if cam_tr is not None:
-                _aim_orbit_camera(cmds, cam_tr, cam_sh, bounds, direction, distance, up_axis, aspect)
-                render_cam = cam_tr
-            else:
-                render_cam = named_camera
-            cmds.lookThru(panel, render_cam)
-            cmds.refresh(force=True)
-            view = omui.M3dView()
-            if hasattr(omui.M3dView, "getM3dViewFromModelPanel"):
-                omui.M3dView.getM3dViewFromModelPanel(panel, view)
-            else:
-                view = omui.M3dView.active3dView()
-            view.refresh(False, True)
-            img = om1.MImage()
-            view.readColorBuffer(img, True)
-            tile_path = tmp_dir / ("fb_%d.png" % idx)
-            img.writeToFile(tile_path.as_posix(), "png")
-            qimg = QtGui.QImage(str(tile_path))
-            if qimg.isNull():
-                raise RuntimeError("failed to decode fallback M3dView tile")
-            images.append(_crop_to_tile(qimg, tile_w, tile_h))
-    return images
-
-
-def _capture_managed(cmds, panel, focus, old_camera, old_time, target_path: Path, fmt: str, ext: str,
-                     *, width: int, height: int, camera: str | None, frame: float | None,
-                     views, frames, target, distance: float | None, shading: str | None) -> dict:
-    """Managed framing / contact-sheet capture with offscreen VP2 primary and M3dView fallback."""
-    up_axis = cmds.upAxis(query=True, axis=True)
-    up_axis = up_axis if up_axis in ("y", "z") else "y"
-    base_frame = float(frame) if frame is not None else float(old_time)
-    need_orbit = (views is not None) or (target is not None) or (distance is not None)
-
-    if frames is not None:
-        if views:
-            direction = _view_direction(views[0], up_axis)
-        elif need_orbit:
-            direction = _camera_direction(cmds, camera or old_camera, up_axis)
-        else:
-            direction = None
-        jobs = [(_frame_label(f), direction, float(f)) for f in frames]
-    elif views is not None:
-        jobs = [(_view_label(v), _view_direction(v, up_axis), base_frame) for v in views]
-    else:
-        direction = _camera_direction(cmds, camera or old_camera, up_axis) if need_orbit else None
-        jobs = [(None, direction, base_frame)]
-
-    cols, rows, tile_w, tile_h, gap = _grid_layout(len(jobs), width, height)
-    aspect = tile_w / float(tile_h)
-    labels = [job[0] if len(jobs) > 1 else None for job in jobs]
-
-    was_modified = bool(cmds.file(query=True, modified=True))
-    old_undo = bool(cmds.undoInfo(query=True, stateWithoutFlush=True))
-    named_camera = camera or old_camera
-    if not need_orbit and camera and not cmds.objExists(camera):
-        raise ValueError("camera not found: %r" % camera)
-
-    with tempfile.TemporaryDirectory(dir=str(target_path.parent), prefix=".maya-") as tmp:
-        tmp_dir = Path(tmp)
-        with ExitStack() as restore:
-            # Restored LIFO: restore modified before re-enabling undo so nothing enters the undo stack.
-            restore.callback(cmds.undoInfo, stateWithoutFlush=old_undo)
-            restore.callback(cmds.file, modified=was_modified)
-            cmds.undoInfo(stateWithoutFlush=False)
-            restore.callback(lambda: (
-                cmds.currentTime(old_time) if abs(float(cmds.currentTime(query=True)) - float(old_time)) > 1e-4 else None
-            ))
-
-            if abs(float(cmds.currentTime(query=True)) - jobs[0][2]) > 1e-4:
-                cmds.currentTime(jobs[0][2])
-
-            bounds = _resolve_target_bounds(cmds, target) if need_orbit else None
-            cam_tr = cam_sh = None
-            if need_orbit:
-                cam_tr, cam_sh = _setup_orbit_camera(cmds, restore, aspect)
-
-            method = "ogs_vp2"
-            try:
-                tile_images = _render_ogs_tiles(
-                    cmds, jobs, cam_tr=cam_tr, cam_sh=cam_sh, named_camera=named_camera,
-                    bounds=bounds, distance=distance, up_axis=up_axis, shading=shading,
-                    tile_w=tile_w, tile_h=tile_h,
-                )
-            except Exception:
-                method = "m3dview"
-                tile_images = _render_m3dview_fallback_tiles(
-                    cmds, panel, focus, old_camera, jobs, cam_tr=cam_tr, cam_sh=cam_sh,
-                    named_camera=named_camera, bounds=bounds, distance=distance,
-                    up_axis=up_axis, shading=shading, tile_w=tile_w, tile_h=tile_h,
-                    tmp_dir=tmp_dir,
-                )
-
-            if shading == "wireframe":
-                bg_rgb = (148, 148, 148)
-            elif shading == "xray":
-                bg_rgb = (132, 132, 132)
-            else:
-                bg_rgb = (40, 40, 40)
-            staged = tmp_dir / ("sheet." + ext)
-            w, h = _compose_tiles(tile_images, labels, cols, rows, tile_w, tile_h, gap, bg_rgb, staged, fmt)
-        os.replace(staged, target_path)
-
-    meta = {
-        "path": str(target_path),
-        "format": fmt,
-        "width": w,
-        "height": h,
-        "capture_method": method,
+def _configure_ogs(cmds, shading):
+    # ogsRender uses VP2 regardless of the project's current production renderer.
+    _set_setting(cmds, "defaultRenderGlobals.imageFormat", 32)  # PNG
+    values = {
+        "lightingMode": 1 if cmds.ls(type="light", visible=True) else 0,
+        "renderMode": {"wireframe": 0, "wireframe_on_shaded": 2}.get(shading, 1),
+        "xrayMode": shading == "xray",
+        "xrayJointDisplay": shading == "xray",
     }
-    if frames is not None:
-        meta["frames"] = [float(f) for f in frames]
-    else:
-        meta["frame"] = base_frame
-    if not need_orbit and named_camera:
-        meta["camera"] = str(named_camera)
-    if shading is not None:
-        meta["shading"] = shading
-    if len(jobs) > 1:
-        meta["grid"] = [cols, rows]
-        meta["tiles"] = [job[0] for job in jobs]
-    if bounds is not None:
-        meta["framed_count"] = bounds["framed_count"]
-        if bounds["bbox"] is not None:
-            meta["bbox"] = bounds["bbox"]
-            meta["size"] = bounds["size"]
-            meta["center"] = bounds["center"]
-    return meta
+    if shading not in ("wireframe", "xray"):
+        values.update(ssaoEnable=True, multiSampleEnable=True)
+    for attr, value in values.items():
+        _set_setting(cmds, "hardwareRenderingGlobals." + attr, value)
+
+
+def _private_output(path, directory: Path) -> Path:
+    if not isinstance(path, str) or not path:
+        raise RuntimeError("ogsRender produced no image path; check the VP2 graphics device and context")
+    image = Path(path)
+    if (directory not in image.parents or ".." in image.parts
+            or image.is_symlink() or directory not in image.resolve().parents):
+        raise RuntimeError("Refusing ogsRender output outside its private directory: %r" % path)
+    return image
+
+
+def _check_tile(cmds, camera, layer, frame):
+    _check_frame(cmds, frame)
+    if not cmds.objExists(camera) or cmds.nodeType(camera) != "camera":
+        raise RuntimeError("Camera disappeared: %s" % camera)
+    actual = cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True)
+    if actual != layer:
+        raise RuntimeError("Render layer mismatch (expected %s, got %s)" % (layer, actual))
+
+
+def _render_tile(cmds, camera, layer, frame, width, height, directory: Path, *, draw) -> Path:
+    directory.mkdir()
+    # Without these tokens Maya can prepend a project-relative camera/layer
+    # folder even to an absolute prefix. GUI renders use the preview path.
+    prefix = directory / "preview_<Camera>_<RenderLayer>"
+    _set_setting(cmds, "defaultRenderGlobals.imageFilePrefix", prefix.as_posix())
+    path_flag = "fullPath" if cmds.about(batch=True) else "fullPathTemp"
+    paths = cmds.renderSettings(camera=camera, layer=layer, firstImageName=True, **{path_flag: True})
+    if not isinstance(paths, (tuple, list)) or not paths:
+        raise RuntimeError("Could not determine the ogsRender output location")
+    for path in paths:
+        if _private_output(path, directory).exists():
+            raise RuntimeError("Refusing to overwrite an existing ogsRender intermediate")
+    _check_tile(cmds, camera, layer, frame)
+    with draw:
+        out = cmds.ogsRender(camera=camera, layer=layer, width=width, height=height,
+                             currentFrame=True, noRenderView=True)
+    _check_tile(cmds, camera, layer, frame)
+    image = _private_output(out, directory)
+    if not image.is_file() or _png_size(image) != (width, height):
+        raise RuntimeError("Missing or wrong-sized ogsRender image; expected %dx%d" % (width, height))
+    return image
+
+
+def _render_tiles(cmds, scratch, times, shape, *, old_time, views, target, isolate, distance, shading, tile_w, tile_h):
+    isolation = import_module(".viewport_isolate", __package__) if isolate else None
+    orbit = views is not None or target is not None or distance is not None
+    paths = []
+    bounds = None
+    with _capture_state(cmds, old_time, orbit) as (cam_tr, layer):
+        for idx, job_frame in enumerate(times):
+            try:
+                # Evaluate without a filter. Visibility can animate even when framing stays fixed.
+                _set_frame(cmds, job_frame)
+                shapes = isolation.visible_shapes(target) if isolate else None
+                if idx == 0:
+                    if orbit:
+                        aspect = tile_w / float(tile_h)
+                        up_axis = cmds.upAxis(query=True, axis=True)
+                        bounds = _resolve_target_bounds(cmds, target, shapes)
+                        directions = ([_view_direction(v, up_axis) for v in views] if views else
+                                      [_camera_direction(cmds, shape)])
+                        shape = _setup_orbit_camera(cmds, cam_tr, aspect)
+                    _configure_ogs(cmds, shading)
+                if orbit:
+                    direction = directions[idx] if len(directions) > 1 else directions[0]
+                    _aim_orbit_camera(cmds, cam_tr, shape, bounds, direction, distance, up_axis, aspect)
+                draw = isolation.draw_only(shapes) if isolate else nullcontext()
+                paths.append(_render_tile(cmds, shape, layer, job_frame, tile_w, tile_h,
+                                          scratch / str(idx), draw=draw))
+            except Exception as exc:
+                camera_info = "camera %s, " % shape if shape else ""
+                raise RuntimeError("ogsRender tile %d (%sframe %s): %s" %
+                                   (idx + 1, camera_info, job_frame, exc)) from exc
+    return paths, bounds
 
 
 def capture_active_viewport(
@@ -790,77 +697,64 @@ def capture_active_viewport(
     views: list | None = None,
     frames: list[float] | None = None,
     target: list[str] | None = None,
+    isolate: bool = False,
     distance: float | None = None,
     shading: str | None = None,
 ) -> dict:
-    """Capture the GUI Maya viewport or a managed multi-view/multi-frame contact sheet."""
+    """Render one camera preview or a contact sheet on the current Maya main thread."""
     import maya.cmds as cmds  # lazy: only reachable inside Maya
 
-    if cmds.about(batch=True):
-        raise RuntimeError(
-            "capture_viewport requires GUI Maya (headless batch mode has no OpenGL 3D viewport)"
-        )
-
+    protocol.validate_isolate(isolate, target)
     target_path = (Path(output_path).absolute() if output_path else
                    config.get_log_dir() / ("viewport_%s.jpg" % uuid.uuid4().hex))
-    fmt, maya_fmt, ext = _capture_format(target_path)
+    fmt, ext = _capture_format(target_path)
+    if cmds.about(batch=True):
+        if camera is None and views is None:
+            views = ["three_quarter"]
+    else:
+        _check_evaluation(cmds)
+        if camera is None and views is None:
+            camera = _panel_camera(cmds)
+
+    shape = _camera_shape(cmds, camera) if views is None else None
+    old_time = float(cmds.currentTime(query=True))
+    base_frame = old_time if frame is None else float(frame)
+    times = [float(f) for f in frames] if frames else [base_frame] * (len(views) if views else 1)
+    labels = protocol.capture_labels(views, times if frames else None)
+    cols, rows, tile_w, tile_h, gap = _grid_layout(len(times), width, height)
+    bg = {"wireframe": 148, "xray": 132}.get(shading, 40)
+
+    # Raw images never use the project directory. Stage the final image on the
+    # destination filesystem so os.replace is atomic even across volumes.
     target_path.parent.mkdir(parents=True, exist_ok=True)
-
-    focus = cmds.getPanel(withFocus=True)
-    panel = focus
-    if not panel or cmds.getPanel(typeOf=panel) != "modelPanel":
-        panel = next((p for p in cmds.getPanel(type="modelPanel") or []
-                      if cmds.modelEditor(p, query=True, activeView=True)), None)
-    if not panel:
-        raise RuntimeError("no active Maya model panel")
-
-    old_time = cmds.currentTime(query=True)
-    old_camera = cmds.modelPanel(panel, query=True, camera=True)
-
-    managed = any(v is not None for v in (views, frames, target, distance, shading))
-    if managed:
-        return _capture_managed(
-            cmds, panel, focus, old_camera, old_time, target_path, fmt, ext,
-            width=width, height=height, camera=camera, frame=frame,
-            views=views, frames=frames, target=target, distance=distance, shading=shading,
-        )
-
-    def restore_camera():
-        if camera or cmds.modelPanel(panel, query=True, camera=True) != old_camera:
-            cmds.lookThru(panel, old_camera)
-
-    def restore_time():
-        if frame is not None or cmds.currentTime(query=True) != old_time:
-            cmds.currentTime(old_time)
-
     with tempfile.TemporaryDirectory(dir=str(target_path.parent), prefix=".maya-") as tmp:
-        # Restore each change even when a later command or another restore fails.
-        with ExitStack() as restore:
-            if focus:
-                restore.callback(cmds.setFocus, focus)
-            restore.callback(restore_camera)
-            restore.callback(restore_time)
-            if panel != focus:
-                cmds.setFocus(panel)
-            if frame is not None:
-                cmds.currentTime(frame)
-            cur_frame = float(cmds.currentTime(query=True))
-            expected_camera = camera or old_camera
-            if camera:
-                cmds.lookThru(panel, camera)
-            cmds.refresh(force=True)
-            staged, (w, h), method, actual_camera, actual_frame = _render_active_m3dview(
-                cmds, panel, cur_frame, expected_camera, width, height, fmt, maya_fmt, ext, Path(tmp)
+        staged = Path(tmp) / ("preview." + ext)
+        with tempfile.TemporaryDirectory(prefix="maya-ogs-") as scratch:
+            paths, bounds = _render_tiles(
+                cmds, Path(scratch).resolve(), times, shape, old_time=old_time, views=views,
+                target=target, isolate=isolate, distance=distance, shading=shading, tile_w=tile_w, tile_h=tile_h,
             )
+            w, h = _compose_tiles(paths, labels, cols, rows, tile_w, tile_h, gap, (bg, bg, bg), staged, fmt)
         os.replace(staged, target_path)
-    meta = {
-        "path": str(target_path),
-        "format": fmt,
-        "width": w,
-        "height": h,
-        "frame": actual_frame,
-        "capture_method": method,
-    }
-    if actual_camera:
-        meta["camera"] = str(actual_camera)
+
+    meta = dict(path=str(target_path), format=fmt, width=w, height=h, capture_method="ogs_vp2")
+    if isolate:
+        meta["isolate"] = True
+    if frames:
+        meta["frames"] = times
+    else:
+        meta["frame"] = base_frame
+    if bounds is None:
+        meta["camera"] = camera
+    if shading is not None:
+        meta["shading"] = shading
+    if len(paths) > 1:
+        meta.update(grid=[cols, rows], tiles=labels)
+        if not frames:
+            # Two different direction vectors can have identical rounded tile labels.
+            meta["views"] = views
+    if bounds is not None:
+        meta["framed_count"] = bounds["framed_count"]
+        if bounds["bbox"] is not None:
+            meta.update(bbox=bounds["bbox"], size=bounds["size"], center=bounds["center"])
     return meta

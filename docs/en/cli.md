@@ -18,6 +18,8 @@ $MAYAPY = "C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe"
 & $MAYAPY .\cli.py config --version 2024
 ```
 
+`status` distinguishes the Maya `version` from the product `bridge_version`. A missing or different product version gives a diagnostic entry only. Operations fail with `version_mismatch` until you [update both ends](./usage.md#upgrade-both-ends).
+
 ## Choose a target
 
 **Existing window:** [Connect Maya](./usage.md) first. Replace the example ID with the ID from `status` or the text copied by the plug button.
@@ -40,9 +42,14 @@ $id = $gui.session_id
 & $MAYAPY .\cli.py exec_code --session-id $id "import maya.cmds as cmds; print(cmds.about(version=True))"
 & $MAYAPY .\cli.py capture_viewport --session-id $id --width 1280 --height 720
 & $MAYAPY .\cli.py capture_viewport --session-id $id --view front_right --view back_right --view back_left --view front_left --shading smooth
+& $MAYAPY .\cli.py capture_viewport --session-id $id --view front --target "|Hero_GRP|Hair_GRP" --isolate
 ```
 
-Capture requires a GUI and outputs JPEG by default (or PNG when `--output` ends with `.png`). Repeat `--view` (1–6 presets or `x,y,z` vectors) or pass `--frames` (2–12 frame numbers), `--target`, `--distance`, and `--shading` (`smooth`, `wireframe`, `wireframe_on_shaded`, `xray`) to render an offscreen VP2 contact sheet. To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
+`capture_viewport` uses `ogsRender` in both GUI and headless Maya. Pass `--session-id` for headless. Without `--camera` or `--view`, GUI uses the active panel camera and headless auto-frames a `three_quarter` view. This renders the scene, not panel overlays. A working VP2 graphics context is required. Output is JPEG by default, or PNG when `--output` ends with `.png`.
+
+Repeat `--view` (1–6 presets or `x,y,z` vectors) or use `--frames` (2–12 frame numbers) for a contact sheet. `--target` frames objects without hiding others. Add `--isolate` to draw only visible meshes and NURBS surfaces under the specified targets without changing Ctrl+1. Repeat `--target` for multiple branches. See [preview options and evaluation limits](./mcp-tools.md#maya_capture_viewport) for `--distance`, `--shading`, and frame changes.
+
+To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
 
 ```powershell
 & $MAYAPY .\cli.py exec_code --session-id $id --file D:/pipeline/check.py --arg=--summary --profile
