@@ -27,14 +27,14 @@ _SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
 
 def _build_instructions():
     return (
-        "Find live Bridges and scene environment (file, modified, up_axis, linear_unit, fps) via "
-        "maya_session(action='list'), or ask the user to right-click the plug button if multiple windows "
-        "are open. session_id identifies a Bridge, not a scene; verify target scene/nodes in the same "
-        "maya_exec call before editing. Batch small checks/edits, and split large builds by module; "
-        "print concise summaries and prefer .ma for new files. Use "
-        "maya_capture_viewport(views=.../frames=...) for multi-angle or animation checks. After a timeout "
-        "or cancellation, verify state before retrying writes. Check maya_session(action='config') before "
-        "first launch. To attach an open Maya, run in Script Editor (Python):\n"
+        "Keep the same session_id for edits and previews. If unknown, call maya_session(action='list'); "
+        "if ambiguous, ask for the ID (right-click the GUI plug to copy). A Bridge can change scenes: "
+        "verify scene and nodes in the same maya_exec call before edits. Check effects before retrying "
+        "uncertain writes after errors, timeouts or cancellation. On version_mismatch for the target, "
+        "report both product versions and stop; do not switch sessions. Before first launch call "
+        "maya_session(action='config'); if initialized=false, ask which installed Maya version or 'auto' "
+        "to save. Batch related work by module and print concise results. Prefer .ma for new scenes.\n"
+        "Attach an unconnected GUI via Script Editor (Python):\n"
         f"import sys; sys.path.insert(0, {_PACKAGE_ROOT!r}); from maya_agent import agent_server; agent_server()"
     )
 
@@ -56,33 +56,35 @@ _TARGET = {"session_id": _NONEMPTY, "timeout": _TIMEOUT}
 
 TOOLS = [
     _tool("maya_session",
-          "Manage Maya sessions. list: find running Bridges and scene environment (optional session_id). "
-          "config: inspect installed Maya versions or set default ('auto' or year). "
-          "start: launch Maya (mode required, returns session_id; pass version OR maya_path/mayapy_path, not both). "
-          "shutdown: stop a Bridge by session_id (GUI stays open; headless exits if saved).", {
+          "list: Bridges and cached scene hints (optional session_id). "
+          "config: list Maya installs; version sets the default (year or 'auto'). "
+          "start: new Maya, mode required; optional version OR maya_path (GUI)/mayapy_path (headless); "
+          "returns session_id. shutdown by session_id: GUI stays open; headless must be unmodified.", {
               "action": {"type": "string", "enum": ["list", "config", "start", "shutdown"]},
               **_TARGET, "mode": {"type": "string", "enum": ["gui", "headless"]},
               "version": _NONEMPTY,
-              "reuse": {"type": "boolean", "description": "Start only: reuse one matching live session (may keep its scene)."},
+              "reuse": {"type": "boolean", "description": "Start only: allow one mode/year match with its scene. No custom path."},
               "maya_path": _NONEMPTY, "mayapy_path": _NONEMPTY,
-              "sync_mcp_config": {"type": "boolean", "description": "Config only: update repo mcp_config.json if present, not global client config."},
+              "sync_mcp_config": {"type": "boolean", "description": "Config only: sync existing repo mcp_config.json, not host settings."},
           }, required=["action"]),
     _tool("maya_exec",
-          "Run code or a UTF-8 file_path (not both) on Maya's main thread for scene queries or edits. "
-          "GUI auto-wraps in one undo chunk—never call undoInfo(openChunk/closeChunk). "
-          "args require file_path; profile adds timing metrics.", {
+          "Run code OR a UTF-8 file_path on Maya's main thread. args: file only. "
+          "GUI attempts one undo chunk; never open/close your own. No automatic rollback. "
+          "Check error_log_count and undo_error even if ok. profile adds timings.", {
               **_TARGET, "code": _NONEMPTY, "file_path": _NONEMPTY,
               "args": {"type": "array", "items": _STRING}, "profile": _BOOL,
           }, required=["session_id"]),
     _tool("maya_capture_viewport",
-          "Render a VP2 camera preview via ogsRender, not a screenshot of panel overlays or isolation. "
-          "Defaults: active camera in GUI; three_quarter in headless (session_id required). "
-          "Use views or frames for grids; width/height bound total output. Returns metadata and inline JPEG "
-          "(PNG via .png output_path; return_image=false for metadata only).", {
+          "VP2 preview via ogsRender, not panel overlays or Ctrl+1. No session_id: unique GUI only. "
+          "Defaults: active GUI camera or headless three_quarter. views/frames share total width/height. "
+          "Metadata + inline JPEG (.png for PNG; return_image=false omits image). "
+          "Never change Ctrl+1 or evaluators to bypass refusal.", {
               **_TARGET,
               "output_path": {"type": "string", "minLength": 1,
-                              "description": "Optional .jpg/.jpeg or .png path (overwritten on success). Defaults to temp .jpg."},
-              "camera": {**_NONEMPTY, "description": "Camera transform or shape; mutually exclusive with views."},
+                              "description": ".jpg/.jpeg/.png; overwritten on success. Default: unique temp .jpg."},
+              "camera": {**_NONEMPTY,
+                         "description": "Camera transform/shape; no views. With target or distance, a temporary camera "
+                                        "uses only the original camera's first sampled direction."},
               "frame": {"type": "number"},
               "views": {"type": "array", "minItems": 1, "maxItems": protocol.MAX_VIEWS,
                         "items": {"anyOf": [_NONEMPTY, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
@@ -91,11 +93,12 @@ TOOLS = [
                          "items": {"type": "number"},
                          "description": "2-12 frame numbers; no frame and at most one view."},
               "target": {"type": "array", "minItems": 1, "items": _NONEMPTY,
-                         "description": "Frame nodes/groups. Keeps other objects by default."},
+                         "description": "Reframe nodes/groups once at the first sample. Keep other objects unless isolate=true."},
               "isolate": {"type": "boolean", "default": False,
-                          "description": "Requires literal target DAG paths/names. Draw only their visible meshes and NURBS surfaces; no panel changes."},
+                          "description": "Requires literal, unambiguous target DAG names/paths. Draw only their visible "
+                                         "meshes and NURBS surfaces. No panel changes."},
               "distance": {"type": "number", "exclusiveMinimum": 0,
-                           "description": "Camera distance in scene linear units (default auto-fit)."},
+                           "description": "Reframe at this distance in scene units (default auto-fit)."},
               "shading": {"type": "string", "enum": list(protocol.SHADING_MODES)},
               "width": {"type": "integer", "minimum": 1, "default": 1280},
               "height": {"type": "integer", "minimum": 1, "default": 720},
