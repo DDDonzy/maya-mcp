@@ -77,6 +77,10 @@ class Stdio(OfflineCase):
         self.assertIn("anyOf", cap_props["views"]["items"])
         self.assertEqual(cap_props["frames"]["minItems"], 2)
         self.assertEqual(cap_props["shading"]["enum"], ["smooth", "wireframe", "wireframe_on_shaded", "xray"])
+        self.assertEqual(cap_props["hide"]["minItems"], 1)
+        self.assertEqual(cap_props["hide"]["items"]["enum"], list(mcp_server.protocol.HIDE_CATEGORIES))
+        self.assertNotIn("error_log_count", answers[1]["result"]["tools"][1]["description"])
+        self.assertNotIn("undo_error", answers[1]["result"]["tools"][1]["description"])
         self.assertEqual(answers[2]["result"], {})
         self.assertEqual(answers[3]["result"]["content"][0]["text"], '{"sessions":[]}')
         self.assertTrue(all(reply["result"]["isError"] for reply in answers[4:7]))
@@ -108,6 +112,8 @@ class Stdio(OfflineCase):
                           ("maya_capture_viewport", {"isolate": True, "target": ["Body.f[4]"]}),
                           ("maya_capture_viewport", {"distance": 0}),
                           ("maya_capture_viewport", {"shading": "rendered"}),
+                          ("maya_capture_viewport", {"hide": []}),
+                          ("maya_capture_viewport", {"hide": ["bogus"]}),
                           ("maya_session", {"action": "list", "session_id": ""}),
                           ("maya_session", {"action": "list", "mode": "gui"}),
                           ("maya_exec", {"code": "pass"})):

@@ -47,7 +47,7 @@ $id = $gui.session_id
 
 `capture_viewport` uses `ogsRender` in both GUI and headless Maya. Pass `--session-id` for headless. Without `--camera` or `--view`, GUI uses the active panel camera and headless auto-frames a `three_quarter` view. This renders the scene, not panel overlays. A working VP2 graphics context is required. Output is JPEG by default, or PNG when `--output` ends with `.png`.
 
-Repeat `--view` (1–6 presets or `x,y,z` vectors) or use `--frames` (2–12 frame numbers) for a contact sheet. `--target` frames objects without hiding others. Add `--isolate` to draw only visible meshes and NURBS surfaces under the specified targets without changing Ctrl+1. Repeat `--target` for multiple branches. See [preview options and evaluation limits](./mcp-tools.md#maya_capture_viewport) for `--distance`, `--shading`, and frame changes.
+Repeat `--view` (1–6 presets or `x,y,z` vectors) or use `--frames` (2–12 frame numbers) for a contact sheet. `--target` frames objects without hiding others. Add `--isolate` to draw only visible DAG objects under the specified targets. Repeat `--target` for multiple branches, and repeat `--hide` (e.g. `--hide ui` or `--hide lights --hide cameras`) to hide VP2 object categories. In GUI mode, active `Ctrl+1` panel isolation is cleared before rendering. See [preview options and evaluation limits](./mcp-tools.md#maya_capture_viewport) for `--distance`, `--shading`, and frame changes.
 
 To run a local UTF-8 script, substitute your file path below. Repeat `--arg` for each argument. `--profile` adds timing and result size metrics.
 

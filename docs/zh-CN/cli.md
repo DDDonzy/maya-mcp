@@ -47,7 +47,7 @@ $id = $gui.session_id
 
 `capture_viewport` 在 GUI 和 Headless 中都使用 `ogsRender`，Headless 必须指定 `--session-id`。不传 `--camera` 或 `--view` 时，GUI 沿用活动面板机位，Headless 用 `three_quarter` 自动构图。预览渲染的是场景，不复刻面板叠加信息，需要可用的 VP2 图形上下文。默认输出 JPEG，`--output` 以 `.png` 结尾时输出 PNG。
 
-重复传 `--view`（1–6 个预设或 `x,y,z` 方向）或使用 `--frames`（2–12 个帧号）生成拼图。`--target` 默认只构图，追加 `--isolate` 后仅绘制目标下的可见网格和 NURBS 曲面，不切换面板的 Ctrl+1。可重复传 `--target` 指定多个分支。`--distance`、`--shading` 和切帧限制详见[预览参数与求值限制](./mcp-tools.md#maya_capture_viewport)。
+重复传 `--view`（1–6 个预设或 `x,y,z` 方向）或使用 `--frames`（2–12 个帧号）生成拼图。`--target` 默认只构图，追加 `--isolate` 后仅绘制目标下的所有可见 DAG 对象。可重复传 `--target` 指定多个分支，并可重复传 `--hide`（例如 `--hide ui` 或 `--hide lights --hide cameras`）隐藏指定 VP2 对象类别；GUI 面板若开着 `Ctrl+1` 会在渲染前强制取消。`--distance`、`--shading` 和切帧限制详见[预览参数与求值限制](./mcp-tools.md#maya_capture_viewport)。
 
 要执行本地 UTF-8 脚本，替换下方文件路径；每个参数使用一个 `--arg`，`--profile` 额外返回耗时和结果大小。
 

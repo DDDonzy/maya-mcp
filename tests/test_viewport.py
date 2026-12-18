@@ -44,31 +44,42 @@ class Viewport(OfflineCase):
         self.frame, self.undo, self.redo, self.dirty = 3.5, True, "Move", False
         self.selection = ["|Hero_GRP|body.vtx[1:3]"]
         self.cameras = {"|persp": "|persp|perspShape", "|shot": "|shot|shotShape"}
+        self.filter_names = [
+            "NURBS Curves", "NURBS Surfaces", "Polygons", "Subdiv Surface",
+            "Particles", "Particle Instance", "Fluids", "Strokes", "Image Planes",
+            "UI", "Lights", "Cameras", "Locators", "Joints", "IK Handles",
+            "Deformers", "Motion Trails", "Components", "Hair Systems", "Follicles",
+            "Misc. UI", "Ornaments",
+        ]
+        self.default_filter_vals = [0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         self.original = {
             "defaultRenderGlobals.currentRenderer": "arnold",
             "defaultRenderGlobals.imageFormat": 8,
             "defaultRenderGlobals.imageFilePrefix": "project/beauty",
             "hardwareRenderingGlobals.lightingMode": 1,
-            "hardwareRenderingGlobals.renderMode": 4,
+            "hardwareRenderingGlobals.renderMode": 1,
             "hardwareRenderingGlobals.xrayMode": False,
             "hardwareRenderingGlobals.xrayJointDisplay": False,
             "hardwareRenderingGlobals.ssaoEnable": False,
             "hardwareRenderingGlobals.multiSampleEnable": False,
+            "hardwareRenderingGlobals.objectTypeFilterValueArray": list(self.default_filter_vals),
             "hardwareRenderingGlobals.multiSampleCount": 8,
             "hardwareRenderingGlobals.textureAutoMaxResolution": 2048,
             "hardwareRenderingGlobals.floatingPointRTFormat": 1,
             "hardwareRenderingGlobals.renderOverrideName": "",
         }
-        self.attrs = self.original.copy()
+        self.attrs = {k: list(v) if isinstance(v, list) else v for k, v in self.original.items()}
         self.rendered = []
         self.images = []
+        self.observed_render_attrs = []
+        self.panel_isolated = {"modelPanel4": False}
         c = self.cmds
         c.getPanel.side_effect = lambda **kw: (
             "editor" if "withFocus" in kw else "scriptedPanel" if "typeOf" in kw else ["modelPanel4"])
         c.modelEditor.return_value = True
         c.modelPanel.return_value = "persp"
         c.play.return_value = False
-        c.isolateSelect.return_value = False
+        c.isolateSelect.side_effect = self._isolate_select
         c.upAxis.return_value = "y"
         c.currentTime.side_effect = lambda *a, **kw: setattr(self, "frame", a[0]) if a else self.frame
         c.file.side_effect = lambda **kw: (
@@ -83,12 +94,28 @@ class Viewport(OfflineCase):
         c.createNode.side_effect = self._create
         c.delete.side_effect = lambda n: self.cameras.pop("|" + n)
         c.exactWorldBoundingBox.return_value = [-2.0, 0.0, -1.5, 2.0, 6.0, 1.5]
-        c.getAttr.side_effect = lambda plug, **kw: False if kw.get("lock") else self.attrs[plug]
+        c.getAttr.side_effect = self._get_attr
         c.setAttr.side_effect = self._set_attr
         c.connectionInfo.return_value = False
         c.editRenderLayerGlobals.return_value = "defaultRenderLayer"
         c.renderSettings.side_effect = self._predict
         c.ogsRender.side_effect = self._render
+
+    def _isolate_select(self, panel, **kw):
+        if kw.get("query"):
+            if kw.get("viewObjects"):
+                return panel + "ViewSelectedSet"
+            return self.panel_isolated.get(panel, False)
+        self.assertFalse(self.undo)
+        self.panel_isolated[panel] = bool(kw["state"])
+
+    def _get_attr(self, plug, **kw):
+        if kw.get("lock"):
+            return False
+        if plug == "hardwareRenderingGlobals.objectTypeFilterNameArray":
+            return list(self.filter_names)
+        val = self.attrs[plug]
+        return list(val) if isinstance(val, list) else val
 
     def _ls(self, name=None, **kw):
         if kw.get("selection"):
@@ -120,6 +147,9 @@ class Viewport(OfflineCase):
     def _set_attr(self, plug, value, **kw):
         self.assertFalse(self.undo)
         self.dirty = True
+        if isinstance(value, list):
+            self.assertEqual(kw.get("type"), "Int32Array")
+            value = list(value)
         if plug in self.attrs:
             self.attrs[plug] = value
 
@@ -135,6 +165,10 @@ class Viewport(OfflineCase):
         self.assertIn(kw["camera"], self.cameras.values())
         self.assertEqual(self.attrs["defaultRenderGlobals.imageFormat"], 32)
         self.assertEqual(self.attrs["defaultRenderGlobals.currentRenderer"], "arnold")
+        self.observed_render_attrs.append({
+            "renderMode": self.attrs["hardwareRenderingGlobals.renderMode"],
+            "filter": dict(zip(self.filter_names, self.attrs["hardwareRenderingGlobals.objectTypeFilterValueArray"])),
+        })
         self.attrs["hardwareRenderingGlobals.textureAutoMaxResolution"] = 32768
         self.rendered.append(self.frame)
         path = Path(self._predict(**self.cmds.renderSettings.call_args[1])[0])
@@ -268,24 +302,61 @@ class Viewport(OfflineCase):
         self.cmds.createNode.assert_not_called()
         self.assertEqual(self.target.read_bytes(), b"old")
 
-    def test_gui_playback_and_isolated_pose_risk_fail_before_mutation(self):
+    @requires_qt
+    def test_gui_playback_fails_and_active_ctrl1_is_cleared_without_restore(self):
         self.cmds.play.return_value = True
         failure = self.tool("maya_capture_viewport", error=True, **self.params)
         self.assertIn("playback", failure["error"])
-        self.cmds.play.return_value = False
-        self.cmds.isolateSelect.return_value = True
-        self.cmds.evaluationManager.return_value = ["parallel"]
-        self.cmds.evaluator.return_value = True
-        failure = self.tool("maya_capture_viewport", error=True, **self.params)
-        self.assertIn("Isolate Select", failure["error"])
-        self.cmds.evaluator.assert_called_once_with(name="invisibility", query=True, enable=True)
-        self.cmds.evaluationManager.assert_called_once_with(query=True, mode=True)
-        self.cmds.isolateSelect.assert_called_once_with("modelPanel4", query=True, state=True)
-        failure = self.tool("maya_capture_viewport", error=True, target=["Hero_GRP"], isolate=True, **self.params)
-        self.assertIn("Isolate Select", failure["error"])
         self.cmds.ogsRender.assert_not_called()
         self.cmds.currentTime.assert_not_called()
         self.cmds.undoInfo.assert_not_called()
+        self.assert_restored()
+
+        self.cmds.play.return_value = False
+        self.panel_isolated["modelPanel4"] = True
+        self.cmds.dgmodified.side_effect = [[], ["defaultRenderGlobals", "modelPanel4ViewSelectedSet"]]
+        meta = self.tool("maya_capture_viewport", **self.params)
+        self.assertEqual(meta["capture_method"], "ogs_vp2")
+        self.assertFalse(self.panel_isolated["modelPanel4"])
+        self.assert_restored()
+
+    @requires_qt
+    def test_textured_modes_default_full_vp2_display_and_hide_categories(self):
+        # Default shows all 21 non-Ornaments types with textured renderMode=4.
+        meta = self.tool("maya_capture_viewport", **self.params)
+        self.assertNotIn("hide", meta)
+        obs = self.observed_render_attrs[-1]
+        self.assertEqual(obs["renderMode"], 4)
+        self.assertEqual(obs["filter"]["Ornaments"], 0)
+        self.assertTrue(all(v == 1 for k, v in obs["filter"].items() if k != "Ornaments"))
+        self.assert_restored()
+
+        # wireframe_on_shaded uses renderMode=5; hide=["ui"] hides helpers and keeps geometry.
+        status, cli_meta = self.cli("capture_viewport", "--session-id", self.bridge.session_id,
+                                    "--camera", "shot", "--shading", "wireframe_on_shaded",
+                                    "--hide", "ui", "--hide", "lights", "--output", str(self.target))
+        self.assertEqual(status, 0, cli_meta)
+        self.assertEqual(cli_meta["hide"], ["ui", "lights"])
+        obs = self.observed_render_attrs[-1]
+        self.assertEqual(obs["renderMode"], 5)
+        self.assertEqual(obs["filter"]["Polygons"], 1)
+        self.assertEqual(obs["filter"]["NURBS Surfaces"], 1)
+        self.assertEqual(obs["filter"]["Joints"], 0)
+        self.assertEqual(obs["filter"]["NURBS Curves"], 0)
+        self.assertEqual(obs["filter"]["Lights"], 0)
+        self.assertEqual(obs["filter"]["Ornaments"], 0)
+        self.assert_restored()
+
+        # Hiding meshes alone leaves joints/curves/lights visible and skips meshes when auto-framing.
+        meta = self.tool("maya_capture_viewport", views=["front"], hide=["meshes", "nurbs_surfaces"],
+                         output_path=str(self.target), session_id=self.bridge.session_id)
+        self.assertEqual(meta["hide"], ["meshes", "nurbs_surfaces"])
+        obs = self.observed_render_attrs[-1]
+        self.assertEqual(obs["filter"]["Polygons"], 0)
+        self.assertEqual(obs["filter"]["NURBS Surfaces"], 0)
+        self.assertEqual(obs["filter"]["Subdiv Surface"], 0)
+        self.assertEqual(obs["filter"]["Joints"], 1)
+        self.assertEqual(obs["filter"]["NURBS Curves"], 1)
         self.assert_restored()
 
     def test_isolation_cannot_bypass_a_version_mismatch_with_a_feature_flag(self):
@@ -336,10 +407,61 @@ class Viewport(OfflineCase):
         self.maya.utils.executeDeferred.assert_not_called()
 
     def _install_filter_host(self):
-        """Simulate batch registration and two instance paths with a shared shape."""
+        """Simulate batch registration and DAG hierarchy with meshes, joints, curves, locators, and instances."""
         class Operation:
             def __init__(self, name):
                 self.name = lambda: name
+
+        mfn = self.om.MFn
+        dag = {
+            "|Hero": (mfn.kTransform, ["|Hero|body", "|Hero|hat", "|Hero|rig"]),
+            "|Hero|body": (mfn.kTransform, ["|Hero|body|bodyShape"]),
+            "|Hero|body|bodyShape": (mfn.kMesh, []),
+            "|Other|body": (mfn.kTransform, ["|Other|body|bodyShape"]),
+            "|Other|body|bodyShape": (mfn.kMesh, []),
+            "|Hero|hat": (mfn.kTransform, ["|Hero|hat|hatShape"]),
+            "|Hero|hat|hatShape": (mfn.kMesh, []),
+            "|Hero|rig": (mfn.kTransform, ["|Hero|rig|j1", "|Hero|rig|ctrl", "|Hero|rig|loc"]),
+            "|Hero|rig|j1": (mfn.kJoint, ["|Hero|rig|j1|j2"]),
+            "|Hero|rig|j1|j2": (mfn.kJoint, []),
+            "|Hero|rig|ctrl": (mfn.kTransform, ["|Hero|rig|ctrl|ctrlShape"]),
+            "|Hero|rig|ctrl|ctrlShape": (mfn.kNurbsCurve, []),
+            "|Hero|rig|loc": (mfn.kTransform, ["|Hero|rig|loc|locShape"]),
+            "|Hero|rig|loc|locShape": (mfn.kLocator, []),
+            "|Empty": (mfn.kTransform, []),
+        }
+        test_case = self
+
+        class FakeDagPath:
+            def __init__(self, path):
+                self._path = path._path if isinstance(path, FakeDagPath) else path
+
+            def fullPathName(self):
+                return self._path
+
+            def length(self):
+                return len([p for p in self._path.split("|") if p])
+
+            def pop(self):
+                self._path = self._path.rsplit("|", 1)[0]
+
+            def childCount(self):
+                return len(dag.get(self._path, (None, []))[1])
+
+            def child(self, i):
+                return dag[self._path][1][i]
+
+            def push(self, child_path):
+                self._path = child_path
+
+            def hasFn(self, kind):
+                node_kind = dag.get(self._path, (mfn.kMesh, []))[0]
+                if kind == mfn.kTransform:
+                    return node_kind in (mfn.kTransform, mfn.kJoint, mfn.kIkHandle)
+                return node_kind == kind
+
+            def isVisible(self):
+                return not ("|hat" in self._path and test_case.frame == 12)
 
         class Selection(list):
             def add(self, item):
@@ -347,14 +469,11 @@ class Viewport(OfflineCase):
                 return self
 
             def getDagPath(items, i):
-                path = Mock()
-                path.hasFn.side_effect = lambda kind: kind == self.om.MFn.kMesh
-                path.fullPathName.return_value = items[i]
-                path.isVisible.side_effect = lambda: not (items[i].endswith("hat") and self.frame == 12)
-                return path
+                return FakeDagPath(items[i])
 
             length = list.__len__
 
+        self.om.MDagPath = FakeDagPath
         self.om.MSelectionList = Selection
         self.om.MFnDagNode.return_value.isIntermediateObject = False
         self.cmds.referenceQuery.return_value = False
@@ -377,8 +496,8 @@ class Viewport(OfflineCase):
 
         def ls(name=None, **kwargs):
             if kwargs.get("allPaths"):
-                paths = ["|Hero|body", "|Other|body", "|Hero|hat"]
-                return [p for p in paths if p.rsplit("|", 1)[-1] == name.rsplit("|", 1)[-1]]
+                paths = list(dag)
+                return [p for p in paths if p == name or p.rsplit("|", 1)[-1] == name.rsplit("|", 1)[-1]]
             return self._ls(name, **kwargs)
 
         def render(**kwargs):
@@ -404,11 +523,27 @@ class Viewport(OfflineCase):
         self.assertEqual((meta["framed_count"], self.rendered), (2, [1, 12, 6.5]))
         both = ["|Hero|body", "|Hero|hat"]
         self.assertEqual(self.draws, [both, ["|Hero|body"], both])
-        self.cmds.exactWorldBoundingBox.assert_called_once_with(both, ignoreInvisible=True)
+        self.cmds.exactWorldBoundingBox.assert_called_once_with(
+            ["|Hero|body|bodyShape", "|Hero|hat|hatShape"], ignoreInvisible=True)
         self.assertFalse(self.registered)
         self.assertTrue(all(kw.get("query") for _, kw in self.cmds.isolateSelect.call_args_list))
         self.assertFalse(any(a[0].endswith(".visibility") for a, _ in self.cmds.setAttr.call_args_list))
         self.cmds.select.assert_not_called()
+        self.assert_restored()
+
+    @requires_qt
+    def test_isolate_supports_joints_curves_locators_and_rejects_empty_group(self):
+        self._install_filter_host()
+        meta = self.tool("maya_capture_viewport", session_id=self.bridge.session_id,
+                         target=["|Hero|rig"], isolate=True, views=["front"], output_path=str(self.target))
+        self.assertIs(meta["isolate"], True)
+        self.assertEqual(meta["framed_count"], 4)
+        self.assertEqual(set(self.draws[-1]), {"|Hero|rig|j1", "|Hero|rig|j1|j2", "|Hero|rig|ctrl", "|Hero|rig|loc"})
+        self.assert_restored()
+
+        err = self.tool("maya_capture_viewport", error=True, session_id=self.bridge.session_id,
+                        target=["|Empty"], isolate=True, views=["front"], output_path=str(self.target))
+        self.assertIn("no drawable", err["error"])
         self.assert_restored()
 
     def test_missing_ambiguous_or_later_hidden_target_never_gives_a_full_scene(self):

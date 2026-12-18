@@ -46,6 +46,11 @@ VIEW_PRESETS = (
     "three_quarter", "front_right", "front_left", "back_right", "back_left",
 )
 SHADING_MODES = ("smooth", "wireframe", "wireframe_on_shaded", "xray")
+HIDE_CATEGORIES = (
+    "ui", "meshes", "nurbs_surfaces", "curves", "joints",
+    "ik_handles", "locators", "lights", "cameras", "deformers",
+    "dynamics", "image_planes",
+)
 MAX_VIEWS = 6
 MAX_FRAMES = 12
 
@@ -274,6 +279,19 @@ def parse_capture_request(body) -> dict:
             raise BadRequest("'shading' must be one of: %s" % ", ".join(SHADING_MODES))
         shading = raw_shading.strip().lower()
 
+    raw_hide = body.get("hide")
+    hide = None
+    if raw_hide is not None:
+        if not isinstance(raw_hide, list) or not raw_hide:
+            raise BadRequest("'hide' must be a non-empty list of object categories")
+        hide = []
+        for item in raw_hide:
+            if not isinstance(item, str) or item.strip().lower() not in HIDE_CATEGORIES:
+                raise BadRequest("'hide' items must be one of: %s" % ", ".join(HIDE_CATEGORIES))
+            cat = item.strip().lower()
+            if cat not in hide:
+                hide.append(cat)
+
     if frame is not None and frames is not None:
         raise BadRequest("specify either 'frame' or 'frames', not both")
     if camera is not None and views is not None:
@@ -294,5 +312,6 @@ def parse_capture_request(body) -> dict:
         "isolate": isolate,
         "distance": distance,
         "shading": shading,
+        "hide": hide,
         "timeout": timeout,
     }

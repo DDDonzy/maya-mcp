@@ -99,17 +99,18 @@ maya_capture_viewport(session_id="<ID>", output_path="D:/captures/pose.png", ret
 - `views`：1–6 个预设视角名（`front`、`back`、`left`、`right`、`top`、`bottom`、`three_quarter`、`front_right`、`front_left`、`back_right`、`back_left`，自动适配 `up_axis`）或世界坐标 `[x, y, z]` 观察方向；与 `camera` 互斥。
 - `frame`：单帧，默认当前时间。`frames`：按请求顺序拼接 2–12 帧，支持小数帧，不能同时传 `frame` 或多个 `views`。
 - `target`：对指定节点或组构图，默认保留其他对象。`distance`：正数视距，按场景线性单位计算，默认自动适配。传入任意一项时，临时相机沿指定视角或原机位方向构图。多帧按首帧包围盒构图，不跟随物体移动。返回 `framed_count`，有有效包围盒时附带 `bbox`、`size`、`center`。
-- `isolate=True`（默认 `False`）：必须传入非空 `target`，使用无歧义的 DAG 节点名或路径。只绘制目标分支中可见的网格和 NURBS 曲面，排除中间形状。指定某个实例时使用完整路径。返回 `isolate: true`；`framed_count` 是首帧按可见 Shape 路径去重后的数量。不接受组件、通配符或不含支持几何体的目标。
-- `shading`：`"smooth"`（默认）、`"wireframe"`、`"wireframe_on_shaded"` 或 `"xray"`。
+- `isolate=True`（默认 `False`）：必须传入非空 `target`，使用无歧义的 DAG 节点名或路径。只绘制目标分支中所有可见的非中间 DAG 对象（网格、NURBS 曲面/曲线、骨骼、Locator、IK Handle、变形器、插件形状等），行为与 Maya 原生隔离一致。指定某个实例时使用完整路径。返回 `isolate: true`；`framed_count` 是首帧去重后的可见目标数量。不接受组件、通配符或不含可绘制 DAG 节点的目标。
+- `shading`：`"smooth"`（默认，带贴图着色）、`"wireframe"`、`"wireframe_on_shaded"`（带贴图+线框叠加）或 `"xray"`（半透明+骨骼透视）。
+- `hide`：可选的 VP2 对象类别隐藏数组（默认显示全部场景对象，仅排除 GUI 装饰项 `Ornaments`）。可选值：`"ui"`（一键隐藏全部非几何辅助项）、`"meshes"`、`"nurbs_surfaces"`、`"curves"`、`"joints"`、`"ik_handles"`、`"locators"`、`"lights"`、`"cameras"`、`"deformers"`、`"dynamics"`、`"image_planes"`。可与 `isolate=True` 正交叠加，未指定 `target` 时也会联动跳过已隐藏类别进行自动构图。
 - `width` / `height`：单图的原生渲染尺寸（默认 `1280 × 720`），拼图则限制**整张画布**的最大尺寸。返回实际尺寸；多格时附带 `grid`、`tiles` 和按顺序排列的 `frames` 或 `views`。拼图元数据与请求不符时客户端报 `invalid_response`，不返回内联图片；此时 Bridge 可能已写入文件。
 
 默认生成 **JPEG**（质量 85，临时目录唯一 `.jpg`）。`output_path` 以 `.png` 结尾时生成无损 **PNG**；仅接受 `.jpg`、`.jpeg` 和 `.png`。默认 `return_image=True`，同时返回元数据和内联图片；传 `False` 仍会写文件，但只返回元数据。支持 MCP Apps 的客户端可放大图片，或用 **Refresh** 重拍，重拍不会复用显式输出路径。
 
 渲染期间暂停撤销记录但不清空历史，使用私有临时目录，逐格检查机位、时间和尺寸。只有状态恢复和图像校验都成功后，才原子替换目标文件。若恢复失败，错误会指出失败步骤，请先检查会话状态再重试。
 
-**绘制隔离不等于 Ctrl+1。** 每次先切到目标帧，再解析当帧可见对象，只在这一次绘制期间启用临时 VP2 过滤器。不切换面板孤立，不选中目标，也不改对象的可见性。场景灯光和绑定依赖仍然生效。若某帧没有可见目标或 VP2 未应用过滤器，整次请求报错，不回退到全场图。
+**绘制隔离不等于 Ctrl+1。** 每次先切到目标帧，再解析当帧可见对象，只在这一次绘制期间启用临时 VP2 过滤器。不选中目标，也不改对象的可见性。场景灯光和绑定依赖仍然生效。若某帧没有可见目标或 VP2 未应用过滤器，整次请求报错，不回退到全场图。
 
-**求值限制**：切帧会暂时移动共享时间轴。请先停止播放。若可见面板开启了隔离显示且不可见对象求值器可能跳过面板外的动画，工具会拒绝出图，不替你解除隔离或更改求值设置。工具不主动清空 Cached Playback，但切帧、绑定、引用和插件回调仍可能影响求值或场景，不保证任意场景完全只读。
+**求值限制**：切帧会暂时移动共享时间轴。请先停止播放。若 GUI 模型面板开启了隔离显示（`Ctrl+1`），工具会先将其强制取消且不恢复，避免不可见对象求值器跳过面板外动画导致姿态过期。工具不主动清空 Cached Playback，但切帧、绑定、引用和插件回调仍可能影响求值或场景，不保证任意场景完全只读。
 
 日志和截图可能含场景信息。请按需清理系统临时目录 `maya-agent/` 下的相关文件。
 

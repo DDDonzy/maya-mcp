@@ -294,7 +294,7 @@ def _camera_matrix(center: tuple[float, float, float], direction: tuple[float, f
     ]
 
 
-def _resolve_target_bounds(cmds, target: list[str] | None, shapes=None) -> dict:
+def _resolve_target_bounds(cmds, target: list[str] | None, shapes=None, hide: list[str] | None = None) -> dict:
     """Frame resolved instance paths for isolation, otherwise keep normal target semantics."""
     if shapes is not None:
         nodes = list(shapes)
@@ -306,13 +306,25 @@ def _resolve_target_bounds(cmds, target: list[str] | None, shapes=None) -> dict:
                 raise ValueError("target node not found: %r" % name)
             nodes.extend(matches)
     else:
-        shapes = cmds.ls(type=("mesh", "nurbsSurface", "subdiv"), visible=True,
-                         long=True, noIntermediate=True) or []
-        if not shapes:
-            shapes = cmds.ls(type=("nurbsCurve", "joint", "locator"), visible=True,
-                             long=True, noIntermediate=True) or []
+        hidden = set(hide or ())
+        primary = []
+        if "meshes" not in hidden:
+            primary.append("mesh")
+        if "nurbs_surfaces" not in hidden:
+            primary.extend(("nurbsSurface", "subdiv"))
+        found = (cmds.ls(type=tuple(primary), visible=True, long=True, noIntermediate=True) or []) if primary else []
+        if not found and "ui" not in hidden:
+            secondary = []
+            if "curves" not in hidden:
+                secondary.append("nurbsCurve")
+            if "joints" not in hidden:
+                secondary.append("joint")
+            if "locators" not in hidden:
+                secondary.append("locator")
+            if secondary:
+                found = cmds.ls(type=tuple(secondary), visible=True, long=True, noIntermediate=True) or []
         nodes = []
-        for shape in shapes:
+        for shape in found:
             if cmds.nodeType(shape) == "joint":
                 nodes.append(shape)
                 continue
@@ -412,15 +424,8 @@ def _compose_tiles(paths, labels, cols: int, rows: int, tile_w: int, tile_h: int
 def _check_evaluation(cmds):
     if cmds.play(query=True, state=True):
         raise RuntimeError("Stop playback before rendering a preview")
-    # Panel isolation can prune animation even for a different offscreen camera.
-    # Toggling the evaluator to work around this can invalidate Cached Playback.
-    models = set(cmds.getPanel(type="modelPanel") or [])
-    if (any(p in models and cmds.isolateSelect(p, query=True, state=True)
-            for p in cmds.getPanel(visiblePanels=True) or [])
-            and cmds.evaluationManager(query=True, mode=True)[0] != "off"
-            and cmds.evaluator(name="invisibility", query=True, enable=True)):
-        raise RuntimeError("Isolate Select (Ctrl+1) can leave offscreen poses stale; "
-                           "preview refused without changing playback or evaluation settings")
+    return [panel for panel in cmds.getPanel(type="modelPanel") or []
+            if cmds.isolateSelect(panel, query=True, state=True)]
 
 
 def _check_frame(cmds, expected):
@@ -435,20 +440,44 @@ def _set_frame(cmds, frame):
         _check_frame(cmds, frame)
 
 
+_HIDE_FILTERS = {
+    "ui": (
+        "UI", "NURBS Curves", "Lights", "Cameras", "Locators", "Joints",
+        "IK Handles", "Deformers", "Motion Trails", "Components",
+        "Hair Systems", "Follicles", "Misc. UI",
+    ),
+    "meshes": ("Polygons",),
+    "nurbs_surfaces": ("NURBS Surfaces", "Subdiv Surface"),
+    "curves": ("NURBS Curves",),
+    "joints": ("Joints",),
+    "ik_handles": ("IK Handles",),
+    "locators": ("Locators",),
+    "lights": ("Lights",),
+    "cameras": ("Cameras",),
+    "deformers": ("Deformers",),
+    "dynamics": ("Particles", "Particle Instance", "Fluids", "Strokes", "Hair Systems", "Follicles"),
+    "image_planes": ("Image Planes",),
+}
+
 _RENDER_SETTINGS = (
     "defaultRenderGlobals.imageFilePrefix", "defaultRenderGlobals.imageFormat",
     "defaultRenderGlobals.currentRenderer",
     "hardwareRenderingGlobals.lightingMode", "hardwareRenderingGlobals.renderMode",
     "hardwareRenderingGlobals.xrayMode", "hardwareRenderingGlobals.xrayJointDisplay",
     "hardwareRenderingGlobals.ssaoEnable", "hardwareRenderingGlobals.multiSampleEnable",
+    "hardwareRenderingGlobals.objectTypeFilterValueArray",
     # First use of VP2 can write these even when no flag requests a change.
     "hardwareRenderingGlobals.textureAutoMaxResolution", "hardwareRenderingGlobals.multiSampleCount",
     "hardwareRenderingGlobals.floatingPointRTFormat", "hardwareRenderingGlobals.renderOverrideName",
 )
 
 
+def _norm_attr(value):
+    return list(value) if isinstance(value, (list, tuple)) else value
+
+
 def _set_setting(cmds, plug, value):
-    current = cmds.getAttr(plug)
+    current = _norm_attr(cmds.getAttr(plug))
     if current == value:
         return
     if plug == "hardwareRenderingGlobals.renderOverrideName" and current:
@@ -462,9 +491,11 @@ def _set_setting(cmds, plug, value):
         om.MSelectionList().add(plug).getPlug(0).setMObject(om.MObject.kNullObj)
     elif isinstance(value, str):
         cmds.setAttr(plug, value, type="string")
+    elif isinstance(value, (list, tuple)):
+        cmds.setAttr(plug, list(value), type="Int32Array")
     else:
         cmds.setAttr(plug, value)
-    if cmds.getAttr(plug) != value:
+    if _norm_attr(cmds.getAttr(plug)) != value:
         raise RuntimeError("Maya did not apply %s = %r" % (plug, value))
 
 
@@ -480,12 +511,12 @@ def _set_undo(cmds, enabled):
             raise RuntimeError("Maya did not restore undo recording to %s" % enabled)
 
 
-def _restore_modified(cmds, dirty):
+def _restore_modified(cmds, dirty, extra_owners=()):
     if cmds.file(query=True, modified=True) == dirty:
         return
     # Do not mark unrelated edits from evaluation or render callbacks as saved.
     if not dirty:
-        owners = {plug.partition(".")[0] for plug in _RENDER_SETTINGS} | {"time1"}
+        owners = {plug.partition(".")[0] for plug in _RENDER_SETTINGS} | {"time1"} | set(extra_owners)
         unexpected = set(cmds.dgmodified() or []) - owners
         if unexpected:
             raise RuntimeError("Unexpected scene edits: %s; leaving scene modified" % sorted(unexpected)[:5])
@@ -495,19 +526,20 @@ def _restore_modified(cmds, dirty):
 
 
 @contextmanager
-def _capture_state(cmds, old_time, orbit):
+def _capture_state(cmds, old_time, orbit, clear_panels=()):
     """Suspend recording once per request. Always attempt every restore before publishing."""
     dirty = cmds.file(query=True, modified=True)
     scene = cmds.file(query=True, sceneName=True)
     layer = cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True)
     if not dirty and cmds.dgmodified():
         raise RuntimeError("Cannot safely restore a clean scene with residual modified nodes")
-    settings = {plug: cmds.getAttr(plug) for plug in _RENDER_SETTINGS}
+    settings = {plug: _norm_attr(cmds.getAttr(plug)) for plug in _RENDER_SETTINGS}
     if settings["hardwareRenderingGlobals.renderOverrideName"]:
         raise RuntimeError("Cannot preview with an existing VP2 render override")
     undo = bool(cmds.undoInfo(query=True, state=True))
     history = _undo_history(cmds) if undo else None
     selection = cmds.ls(selection=True, long=True) or []
+    cleared_sets = set()
     cam_tr = None
     failures = []
     error = None
@@ -544,10 +576,15 @@ def _capture_state(cmds, old_time, orbit):
             raise RuntimeError("Render layer changed during capture")
         _check_frame(cmds, old_time)
         if not failures:
-            _restore_modified(cmds, dirty)
+            _restore_modified(cmds, dirty, cleared_sets)
 
     try:
         _set_undo(cmds, False)
+        for panel in clear_panels:
+            view_set = cmds.isolateSelect(panel, query=True, viewObjects=True)
+            if isinstance(view_set, str) and view_set:
+                cleared_sets.add(view_set)
+            cmds.isolateSelect(panel, state=False)
         if orbit:
             cam_tr = cmds.createNode("transform", name=":_maya_mcp_cap_" + uuid.uuid4().hex, skipSelect=True)
         yield cam_tr, layer
@@ -596,17 +633,30 @@ def _aim_orbit_camera(cmds, cam_tr: str, cam_sh: str, bounds: dict, direction,
     cmds.xform(cam_tr, matrix=mat, worldSpace=True)
 
 
-def _configure_ogs(cmds, shading):
+def _object_filter_values(cmds, hide):
+    names = cmds.getAttr("hardwareRenderingGlobals.objectTypeFilterNameArray") or []
+    if not names:
+        return None
+    hidden = {"Ornaments"}  # Crashes batch/headless VP2 via missing GUI color table.
+    for category in hide or ():
+        hidden.update(_HIDE_FILTERS[category])
+    return [0 if name in hidden else 1 for name in names]
+
+
+def _configure_ogs(cmds, shading, hide=None):
     # ogsRender uses VP2 regardless of the project's current production renderer.
     _set_setting(cmds, "defaultRenderGlobals.imageFormat", 32)  # PNG
     values = {
         "lightingMode": 1 if cmds.ls(type="light", visible=True) else 0,
-        "renderMode": {"wireframe": 0, "wireframe_on_shaded": 2}.get(shading, 1),
+        "renderMode": {"wireframe": 0, "wireframe_on_shaded": 5}.get(shading, 4),
         "xrayMode": shading == "xray",
         "xrayJointDisplay": shading == "xray",
     }
     if shading not in ("wireframe", "xray"):
         values.update(ssaoEnable=True, multiSampleEnable=True)
+    filter_vals = _object_filter_values(cmds, hide)
+    if filter_vals is not None:
+        values["objectTypeFilterValueArray"] = filter_vals
     for attr, value in values.items():
         _set_setting(cmds, "hardwareRenderingGlobals." + attr, value)
 
@@ -654,30 +704,31 @@ def _render_tile(cmds, camera, layer, frame, width, height, directory: Path, *, 
     return image
 
 
-def _render_tiles(cmds, scratch, times, shape, *, old_time, views, target, isolate, distance, shading, tile_w, tile_h):
+def _render_tiles(cmds, scratch, times, shape, *, old_time, views, target, isolate,
+                  distance, shading, hide, bg_rgb, tile_w, tile_h, clear_panels=()):
     isolation = import_module(".viewport_isolate", __package__) if isolate else None
     orbit = views is not None or target is not None or distance is not None
     paths = []
     bounds = None
-    with _capture_state(cmds, old_time, orbit) as (cam_tr, layer):
+    with _capture_state(cmds, old_time, orbit, clear_panels=clear_panels) as (cam_tr, layer):
         for idx, job_frame in enumerate(times):
             try:
                 # Evaluate without a filter. Visibility can animate even when framing stays fixed.
                 _set_frame(cmds, job_frame)
-                shapes = isolation.visible_shapes(target) if isolate else None
+                draw_nodes, bound_nodes = isolation.visible_targets(target) if isolate else (None, None)
                 if idx == 0:
                     if orbit:
                         aspect = tile_w / float(tile_h)
                         up_axis = cmds.upAxis(query=True, axis=True)
-                        bounds = _resolve_target_bounds(cmds, target, shapes)
+                        bounds = _resolve_target_bounds(cmds, target, bound_nodes, hide=hide)
                         directions = ([_view_direction(v, up_axis) for v in views] if views else
                                       [_camera_direction(cmds, shape)])
                         shape = _setup_orbit_camera(cmds, cam_tr, aspect)
-                    _configure_ogs(cmds, shading)
+                    _configure_ogs(cmds, shading, hide=hide)
                 if orbit:
                     direction = directions[idx] if len(directions) > 1 else directions[0]
                     _aim_orbit_camera(cmds, cam_tr, shape, bounds, direction, distance, up_axis, aspect)
-                draw = isolation.draw_only(shapes) if isolate else nullcontext()
+                draw = isolation.draw_only(draw_nodes, bg_rgb=bg_rgb) if isolate else nullcontext()
                 paths.append(_render_tile(cmds, shape, layer, job_frame, tile_w, tile_h,
                                           scratch / str(idx), draw=draw))
             except Exception as exc:
@@ -700,6 +751,7 @@ def capture_active_viewport(
     isolate: bool = False,
     distance: float | None = None,
     shading: str | None = None,
+    hide: list[str] | None = None,
 ) -> dict:
     """Render one camera preview or a contact sheet on the current Maya main thread."""
     import maya.cmds as cmds  # lazy: only reachable inside Maya
@@ -708,11 +760,12 @@ def capture_active_viewport(
     target_path = (Path(output_path).absolute() if output_path else
                    config.get_log_dir() / ("viewport_%s.jpg" % uuid.uuid4().hex))
     fmt, ext = _capture_format(target_path)
+    clear_panels = ()
     if cmds.about(batch=True):
         if camera is None and views is None:
             views = ["three_quarter"]
     else:
-        _check_evaluation(cmds)
+        clear_panels = tuple(_check_evaluation(cmds))
         if camera is None and views is None:
             camera = _panel_camera(cmds)
 
@@ -732,7 +785,8 @@ def capture_active_viewport(
         with tempfile.TemporaryDirectory(prefix="maya-ogs-") as scratch:
             paths, bounds = _render_tiles(
                 cmds, Path(scratch).resolve(), times, shape, old_time=old_time, views=views,
-                target=target, isolate=isolate, distance=distance, shading=shading, tile_w=tile_w, tile_h=tile_h,
+                target=target, isolate=isolate, distance=distance, shading=shading, hide=hide,
+                bg_rgb=(bg, bg, bg), tile_w=tile_w, tile_h=tile_h, clear_panels=clear_panels,
             )
             w, h = _compose_tiles(paths, labels, cols, rows, tile_w, tile_h, gap, (bg, bg, bg), staged, fmt)
         os.replace(staged, target_path)
@@ -748,6 +802,8 @@ def capture_active_viewport(
         meta["camera"] = camera
     if shading is not None:
         meta["shading"] = shading
+    if hide:
+        meta["hide"] = list(hide)
     if len(paths) > 1:
         meta.update(grid=[cols, rows], tiles=labels)
         if not frames:

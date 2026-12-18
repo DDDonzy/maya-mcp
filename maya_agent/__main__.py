@@ -40,7 +40,8 @@ def _execute(args):
         return client.capture_viewport(
             output_path=args.output, width=args.width, height=args.height,
             camera=args.camera, frame=args.frame, views=views, frames=args.frames,
-            target=args.target, isolate=args.isolate, distance=args.distance, shading=args.shading, **target,
+            target=args.target, isolate=args.isolate, distance=args.distance,
+            shading=args.shading, hide=args.hide, **target,
         )
     if args.cmd == "shutdown":
         return client.shutdown(**target)
@@ -94,9 +95,11 @@ def _build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--target", action="append", metavar="NODE",
                     help="node or group to frame (repeatable; keeps other objects by default)")
     cv.add_argument("--isolate", action="store_true",
-                    help="draw only visible meshes and NURBS surfaces under --target, without changing panels")
+                    help="draw only visible DAG objects under --target")
     cv.add_argument("--distance", type=float, help="override camera distance in scene linear units")
     cv.add_argument("--shading", choices=protocol.SHADING_MODES, help="viewport shading mode")
+    cv.add_argument("--hide", action="append", choices=protocol.HIDE_CATEGORIES, metavar="CATEGORY",
+                    help="VP2 object category to hide (repeatable; 'ui' hides all non-geometry helpers)")
 
     sd = sub.add_parser("shutdown", help="request shutdown by session ID")
     for cmd in (st, ec, cv, sd):

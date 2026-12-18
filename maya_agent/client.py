@@ -339,14 +339,14 @@ def exec_code(*, code_file=None, code=None, session_id=None,
 
 def capture_viewport(output_path=None, *, width=1280, height=720, camera=None, frame=None,
                      views=None, frames=None, target=None, isolate=False, distance=None, shading=None,
-                     session_id=None, timeout=protocol.DEFAULT_TIMEOUT):
+                     hide=None, session_id=None, timeout=protocol.DEFAULT_TIMEOUT):
     """Capture the specified Bridge, or the unique GUI if no ID was given."""
     data = dict(output_path=str(output_path) if isinstance(output_path, Path) else output_path,
                 width=width, height=height, camera=camera, frame=frame, timeout=timeout)
     if isolate is not False:
         data["isolate"] = isolate
     for key, value in (("views", views), ("frames", frames), ("target", target),
-                       ("distance", distance), ("shading", shading)):
+                       ("distance", distance), ("shading", shading), ("hide", hide)):
         if value is not None:
             data[key] = value
     opts = protocol.parse_capture_request(data)
