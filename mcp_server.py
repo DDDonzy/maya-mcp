@@ -76,7 +76,7 @@ TOOLS = [
     _tool("maya_capture_viewport",
           "VP2 preview via ogsRender (textured, all scene objects shown; clears GUI Ctrl+1). "
           "No session_id: unique GUI only. Defaults: active GUI camera or headless three_quarter. "
-          "views/frames share width/height. Metadata + inline JPEG (.png for PNG; return_image=false omits image).", {
+          "views/frames contact sheet fits width/height. Metadata + inline JPEG (.png for PNG; return_image=false omits image).", {
               **_TARGET,
               "output_path": {"type": "string", "minLength": 1,
                               "description": ".jpg/.jpeg/.png; overwritten on success. Default: temp .jpg."},
@@ -92,7 +92,7 @@ TOOLS = [
               "target": {"type": "array", "minItems": 1, "items": _NONEMPTY,
                          "description": "Reframe nodes/groups at first sample; keeps others unless isolate=true."},
               "isolate": {"type": "boolean", "default": False,
-                          "description": "Literal unambiguous target DAG paths; draw only those visible branches."},
+                          "description": "Requires literal unambiguous target DAG paths; draw only those visible branches."},
               "distance": {"type": "number", "exclusiveMinimum": 0,
                            "description": "Reframe distance in scene units (default auto-fit)."},
               "shading": {"type": "string", "enum": list(protocol.SHADING_MODES)},
