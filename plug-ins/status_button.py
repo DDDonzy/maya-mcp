@@ -19,7 +19,7 @@ _COLORS = {"stopped": "#a4a4a4", "running": "#83e898", "busy": "#ffb65b", "error
 
 
 class _HoverCard(QtWidgets.QWidget):
-    def __init__(self, button):
+    def __init__(self, button, version=""):
         super().__init__(button, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
         self.setObjectName("mayaMCPHoverCard")
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -63,6 +63,11 @@ class _HoverCard(QtWidgets.QWidget):
         self.action = label("", 3, 1)
         self.right = label("Right click", 4, muted=True)
         self.copy = label("", 4, 1)
+        self.version_label = label("Version", 5, muted=True)
+        self.version = label("v" + version if version else "", 5, 1)
+        if not version:
+            self.version_label.setVisible(False)
+            self.version.setVisible(False)
 
     def paintEvent(self, event):
         # A translucent tooltip window can skip Qt's stylesheet background.
@@ -99,11 +104,12 @@ class _HoverCard(QtWidgets.QWidget):
 
 
 class StatusButton(QtWidgets.QAbstractButton):
-    def __init__(self, pointer, toggle, copy_text):
+    def __init__(self, pointer, toggle, copy_text, version=""):
         host = wrapInstance(pointer, QtWidgets.QWidget)
         super().__init__(host)
         self._host = host
         self._copy_text = copy_text
+        self._version = version
         self._state = "stopped"
         self._session = None
         self._card = None
@@ -227,7 +233,7 @@ class StatusButton(QtWidgets.QAbstractButton):
         if not self.isVisible():
             return
         if self._card is None:
-            self._card = _HoverCard(self)
+            self._card = _HoverCard(self, version=self._version)
         self._card.present(self, self._state, self._session, self._copied.isActive())
 
     def _refresh_card(self):

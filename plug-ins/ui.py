@@ -46,7 +46,7 @@ class BridgeButton:
         ptr = OpenMayaUI.MQtUtil.findControl(self.control)
         if not ptr:
             raise RuntimeError("Maya did not create the command line control")
-        self.view = self._view_type(int(ptr), self._toggle, self._copy_text)
+        self.view = self._view_type(int(ptr), self._toggle, self._copy_text, version=maya_agent.__version__)
         maya_agent._bridge_listeners.add(self.refresh)
         self.refresh()
 

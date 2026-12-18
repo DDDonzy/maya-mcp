@@ -86,9 +86,10 @@ class Button(OfflineCase):
             return {"StatusButton": self._make_view}
         return run_path(path)
 
-    def _make_view(self, pointer, toggle, copy_text):
+    def _make_view(self, pointer, toggle, copy_text, version=""):
         self.toggle = toggle
         self.copy_text = copy_text
+        self.version = version
         return self.view
 
     def _button(self, name, **args):
@@ -244,7 +245,7 @@ class Button(OfflineCase):
         card = button.findChild(QtWidgets.QWidget, "mayaMCPHoverCard")
         self.assertTrue(card.isVisible())
         labels = [w.text() for w in card.findChildren(QtWidgets.QLabel)]
-        for text in (bridge.session_id, "Stop server", "Copy session ID"):
+        for text in (bridge.session_id, "Stop server", "Copy session ID", "Version", "v" + maya_agent.__version__):
             self.assertIn(text, labels)
         self.assertGreater(card.grab().toImage().pixelColor(5, 5).alpha(), 240)
         app.sendEvent(button, QtCore.QEvent(QtCore.QEvent.Leave))
